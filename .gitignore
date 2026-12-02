@@ -1,0 +1,35 @@
+# Binaries and build artifacts
+/shamela-engine
+/dist/
+/bin/
+*.exe
+*.out
+*.prof
+
+# Local databases, packs, vector indexes, and downloaded archives
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.svec
+*.zst
+*.zst.*
+*.parquet
+/data/
+/.shamela-cache/
+
+# Secrets & environment overrides
+.env
+.env.*
+
+# Editor / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Python bytecode
+__pycache__/
+*.py[cod]

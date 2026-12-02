@@ -1,0 +1,757 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/ridloabelian/shamela-engine/internal/canonical"
+)
+
+// PageRecord represents a single rendered Shamela book page with its canonical URI.
+type PageRecord struct {
+	CanonicalURI string `json:"canonical_uri"`
+	PointID      string `json:"point_id,omitempty"`
+	BookID       int    `json:"book_id"`
+	ShamelaID    int    `json:"shamela_id,omitempty"`
+	Title        string `json:"title,omitempty"`
+	Author       string `json:"author,omitempty"`
+	DeathAH      int    `json:"death_ah,omitempty"`
+	Vol          int    `json:"vol"`
+	Page         int    `json:"page"`
+	SequenceNum  int    `json:"sequence_num,omitempty"`
+	Body         string `json:"body"`
+	Footnotes    string `json:"footnotes,omitempty"`
+}
+
+// PageContextResponse bundles a target page along with surrounding context pages and TOC trail.
+type PageContextResponse struct {
+	CanonicalURI  string       `json:"canonical_uri"`
+	Page          PageRecord   `json:"page"`
+	PrevPages     []PageRecord `json:"prev_pages"`
+	NextPages     []PageRecord `json:"next_pages"`
+	TOCBreadcrumb []string     `json:"toc_breadcrumb"`
+}
+
+// TOCEntry represents a table-of-contents node inside a Shamela book.
+type TOCEntry struct {
+	TitleID   int    `json:"title_id"`
+	PageID    int    `json:"page_id,omitempty"`
+	ParentID  *int   `json:"parent_id,omitempty"`
+	TitleText string `json:"title_text"`
+	Vol       int    `json:"vol,omitempty"`
+	Page      int    `json:"page,omitempty"`
+	URI       string `json:"canonical_uri,omitempty"`
+}
+
+// BookMetaResponse returns bibliographic metadata and optional TOC entries.
+type BookMetaResponse struct {
+	Book       BookSummary `json:"book"`
+	BetakaText string      `json:"betaka_text,omitempty"`
+	TOC        []TOCEntry  `json:"toc,omitempty"`
+}
+
+// CiteRequest describes a citation formatting request.
+type CiteRequest struct {
+	URI    string `json:"uri,omitempty"`
+	BookID int    `json:"book_id,omitempty"`
+	Vol    int    `json:"vol,omitempty"`
+	Page   int    `json:"page,omitempty"`
+	Surah  int    `json:"surah,omitempty"`
+	Ayah   int    `json:"ayah,omitempty"`
+	Style  string `json:"style,omitempty"` // arabic (default), academic, markdown
+}
+
+// CiteResponse contains the formatted citation string and canonical URI.
+type CiteResponse struct {
+	CanonicalURI string `json:"canonical_uri"`
+	Style        string `json:"style"`
+	Citation     string `json:"citation"`
+	Title        string `json:"title,omitempty"`
+	Author       string `json:"author,omitempty"`
+	DeathAH      int    `json:"death_ah,omitempty"`
+	Vol          int    `json:"vol,omitempty"`
+	Page         int    `json:"page,omitempty"`
+	Surah        int    `json:"surah,omitempty"`
+	Ayah         int    `json:"ayah,omitempty"`
+}
+
+// HealthReport summarizes database health, active schema mode, and corpus counts.
+type HealthReport struct {
+	Status     string     `json:"status"`
+	DBPath     string     `json:"db_path"`
+	DBSizeMB   float64    `json:"db_size_mb"`
+	SchemaMode SchemaMode `json:"schema_mode"`
+	Books      int        `json:"books"`
+	Pages      int        `json:"pages"`
+	Authors    int        `json:"authors"`
+	Categories int        `json:"categories"`
+	QuranCount int        `json:"quran_verses"`
+	FTS5Ready  bool       `json:"fts5_ready"`
+}
+
+// GetPage fetches a target page and surrounding context pages (page-N..page+N) plus TOC trail.
+func (s *Store) GetPage(ctx context.Context, bookID, vol, pageNum, contextWindow int) (PageContextResponse, error) {
+	if bookID <= 0 {
+		return PageContextResponse{}, fmt.Errorf("book_id must be positive")
+	}
+	if pageNum <= 0 {
+		pageNum = 1
+	}
+	if contextWindow < 0 {
+		contextWindow = 0
+	}
+	if contextWindow > 10 {
+		contextWindow = 10
+	}
+
+	if s.mode == SchemaBM25Chunks {
+		return s.getPageBM25Chunks(ctx, bookID, vol, pageNum, contextWindow)
+	}
+
+	actualBookID, err := s.ResolveBookID(ctx, bookID)
+	if err != nil {
+		return PageContextResponse{}, err
+	}
+
+	var meta BookSummary
+	var death int
+	err = s.db.QueryRowContext(ctx,
+		`SELECT book_id, COALESCE(shamela_id,0), title_ar, COALESCE(main_author_name_ar,''), COALESCE(main_author_death_hijri,0)
+		 FROM books WHERE book_id = ?`, actualBookID,
+	).Scan(&meta.BookID, &meta.ShamelaID, &meta.Title, &meta.Author, &death)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PageContextResponse{}, fmt.Errorf("book %d: %w", bookID, ErrNotFound)
+	}
+	if err != nil {
+		return PageContextResponse{}, err
+	}
+	if isValidHijriYear(death) {
+		meta.DeathAH = death
+	}
+
+	var target PageRecord
+	var pageID sql.NullInt64
+	var footnotes sql.NullString
+
+	fetchTarget := func(whereVol bool) error {
+		q := `SELECT page_id, book_id, vol, page_num, sequence_num, COALESCE(point_id,''), body, footnotes
+		      FROM pages WHERE book_id = ?`
+		args := []any{actualBookID}
+		if whereVol && vol > 0 {
+			q += " AND vol = ?"
+			args = append(args, vol)
+		}
+		q += " AND page_num = ? ORDER BY sequence_num ASC LIMIT 1"
+		args = append(args, pageNum)
+		return s.db.QueryRowContext(ctx, q, args...).Scan(
+			&pageID, &target.BookID, &target.Vol, &target.Page,
+			&target.SequenceNum, &target.PointID, &target.Body, &footnotes,
+		)
+	}
+
+	err = fetchTarget(vol > 0)
+	if errors.Is(err, sql.ErrNoRows) && vol <= 0 {
+		// Default vol=1 failed? Already tried without vol; handled below.
+	} else if errors.Is(err, sql.ErrNoRows) && vol > 0 {
+		// Do not silently return a different volume when caller explicitly asked for a specific vol.
+		return PageContextResponse{}, fmt.Errorf("book %d vol %d page %d: %w", actualBookID, vol, pageNum, ErrNotFound)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return PageContextResponse{}, fmt.Errorf("book %d page %d: %w", actualBookID, pageNum, ErrNotFound)
+	}
+	if err != nil {
+		return PageContextResponse{}, err
+	}
+
+	target.ShamelaID = meta.ShamelaID
+	target.Title = meta.Title
+	target.Author = meta.Author
+	target.DeathAH = meta.DeathAH
+	target.Footnotes = footnotes.String
+	target.CanonicalURI = canonical.FormatShamelaURI(target.BookID, target.Vol, target.Page)
+
+	prevPages := make([]PageRecord, 0)
+	nextPages := make([]PageRecord, 0)
+
+	if contextWindow > 0 {
+		prevRows, err := s.db.QueryContext(ctx,
+			`SELECT book_id, vol, page_num, sequence_num, COALESCE(point_id,''), body, COALESCE(footnotes,'')
+			 FROM pages WHERE book_id = ? AND sequence_num < ?
+			 ORDER BY sequence_num DESC LIMIT ?`,
+			actualBookID, target.SequenceNum, contextWindow,
+		)
+		if err != nil {
+			return PageContextResponse{}, err
+		}
+		for prevRows.Next() {
+			var pr PageRecord
+			if err := prevRows.Scan(&pr.BookID, &pr.Vol, &pr.Page, &pr.SequenceNum, &pr.PointID, &pr.Body, &pr.Footnotes); err != nil {
+				_ = prevRows.Close()
+				return PageContextResponse{}, err
+			}
+			pr.ShamelaID = meta.ShamelaID
+			pr.Title = meta.Title
+			pr.Author = meta.Author
+			pr.DeathAH = meta.DeathAH
+			pr.CanonicalURI = canonical.FormatShamelaURI(pr.BookID, pr.Vol, pr.Page)
+			prevPages = append(prevPages, pr)
+		}
+		if err := prevRows.Close(); err != nil {
+			return PageContextResponse{}, err
+		}
+		// Reverse descending rows into chronological reading order.
+		for i, j := 0, len(prevPages)-1; i < j; i, j = i+1, j-1 {
+			prevPages[i], prevPages[j] = prevPages[j], prevPages[i]
+		}
+
+		nextRows, err := s.db.QueryContext(ctx,
+			`SELECT book_id, vol, page_num, sequence_num, COALESCE(point_id,''), body, COALESCE(footnotes,'')
+			 FROM pages WHERE book_id = ? AND sequence_num > ?
+			 ORDER BY sequence_num ASC LIMIT ?`,
+			actualBookID, target.SequenceNum, contextWindow,
+		)
+		if err != nil {
+			return PageContextResponse{}, err
+		}
+		for nextRows.Next() {
+			var nr PageRecord
+			if err := nextRows.Scan(&nr.BookID, &nr.Vol, &nr.Page, &nr.SequenceNum, &nr.PointID, &nr.Body, &nr.Footnotes); err != nil {
+				_ = nextRows.Close()
+				return PageContextResponse{}, err
+			}
+			nr.ShamelaID = meta.ShamelaID
+			nr.Title = meta.Title
+			nr.Author = meta.Author
+			nr.DeathAH = meta.DeathAH
+			nr.CanonicalURI = canonical.FormatShamelaURI(nr.BookID, nr.Vol, nr.Page)
+			nextPages = append(nextPages, nr)
+		}
+		if err := nextRows.Close(); err != nil {
+			return PageContextResponse{}, err
+		}
+	}
+
+	breadcrumb, err := s.tocBreadcrumb(ctx, actualBookID, target.SequenceNum)
+	if err != nil {
+		return PageContextResponse{}, err
+	}
+
+	return PageContextResponse{
+		CanonicalURI:  target.CanonicalURI,
+		Page:          target,
+		PrevPages:     prevPages,
+		NextPages:     nextPages,
+		TOCBreadcrumb: breadcrumb,
+	}, nil
+}
+
+func (s *Store) tocBreadcrumb(ctx context.Context, bookID, seq int) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT t.title_id, t.parent_id, t.title_text, COALESCE(p.sequence_num, 0)
+		 FROM toc t
+		 LEFT JOIN pages p ON p.book_id = t.book_id AND p.page_id = t.page_id
+		 WHERE t.book_id = ?
+		 ORDER BY COALESCE(p.sequence_num, 0) ASC, t.title_id ASC`, bookID,
+	)
+	if err != nil {
+		return []string{}, err
+	}
+	defer rows.Close()
+
+	type node struct {
+		id       int
+		parentID *int
+		text     string
+		seq      int
+	}
+	byID := make(map[int]node)
+	var ordered []node
+	for rows.Next() {
+		var n node
+		var pid sql.NullInt64
+		if err := rows.Scan(&n.id, &pid, &n.text, &n.seq); err != nil {
+			return nil, err
+		}
+		if pid.Valid {
+			v := int(pid.Int64)
+			n.parentID = &v
+		}
+		byID[n.id] = n
+		ordered = append(ordered, n)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	var matched *node
+	for i := range ordered {
+		if ordered[i].seq > 0 && ordered[i].seq <= seq {
+			matched = &ordered[i]
+		}
+	}
+	if matched == nil {
+		return []string{}, nil
+	}
+
+	var trail []string
+	seen := make(map[int]bool)
+	cur := matched
+	for cur != nil && !seen[cur.id] {
+		seen[cur.id] = true
+		trail = append(trail, cur.text)
+		if cur.parentID == nil {
+			break
+		}
+		next, ok := byID[*cur.parentID]
+		if !ok {
+			break
+		}
+		cur = &next
+	}
+	for i, j := 0, len(trail)-1; i < j; i, j = i+1, j-1 {
+		trail[i], trail[j] = trail[j], trail[i]
+	}
+	return trail, nil
+}
+
+func (s *Store) getPageBM25Chunks(ctx context.Context, bookID, vol, pageNum, contextWindow int) (PageContextResponse, error) {
+	if vol <= 0 {
+		vol = 1
+	}
+	pageRef := fmt.Sprintf("V%02dP%03d", vol, pageNum)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT rowid, COALESCE(point_id,''), COALESCE(title,''), COALESCE(author,''), text_norm
+		 FROM chunks WHERE CAST(book_id AS INTEGER) = ? AND page = ? ORDER BY rowid ASC`,
+		bookID, pageRef,
+	)
+	if err != nil {
+		return PageContextResponse{}, err
+	}
+	defer rows.Close()
+
+	var bodies []string
+	var firstRowID int64
+	var pointID, title, author string
+	for rows.Next() {
+		var rid int64
+		var pid, t, a, txt string
+		if err := rows.Scan(&rid, &pid, &t, &a, &txt); err != nil {
+			return PageContextResponse{}, err
+		}
+		if firstRowID == 0 {
+			firstRowID = rid
+			pointID, title, author = pid, t, a
+		}
+		bodies = append(bodies, txt)
+	}
+	if err := rows.Err(); err != nil {
+		return PageContextResponse{}, err
+	}
+	if len(bodies) == 0 {
+		return PageContextResponse{}, fmt.Errorf("book %d vol %d page %d: %w", bookID, vol, pageNum, ErrNotFound)
+	}
+
+	uri := canonical.FormatShamelaURI(bookID, vol, pageNum)
+	target := PageRecord{
+		CanonicalURI: uri,
+		PointID:      pointID,
+		BookID:       bookID,
+		Title:        title,
+		Author:       author,
+		Vol:          vol,
+		Page:         pageNum,
+		Body:         strings.Join(bodies, "\n"),
+	}
+
+	prevPages := make([]PageRecord, 0)
+	nextPages := make([]PageRecord, 0)
+	if contextWindow > 0 {
+		for offset := -contextWindow; offset <= contextWindow; offset++ {
+			if offset == 0 || pageNum+offset < 1 {
+				continue
+			}
+			adjRef := fmt.Sprintf("V%02dP%03d", vol, pageNum+offset)
+			adjRows, err := s.db.QueryContext(ctx,
+				`SELECT COALESCE(point_id,''), text_norm
+				 FROM chunks WHERE CAST(book_id AS INTEGER) = ? AND page = ?
+				 ORDER BY rowid ASC`,
+				bookID, adjRef,
+			)
+			if err != nil {
+				continue
+			}
+			var adjPID string
+			var adjParts []string
+			for adjRows.Next() {
+				var pid, txt string
+				if err := adjRows.Scan(&pid, &txt); err != nil {
+					continue
+				}
+				if adjPID == "" {
+					adjPID = pid
+				}
+				adjParts = append(adjParts, txt)
+			}
+			_ = adjRows.Close()
+			if len(adjParts) == 0 {
+				continue
+			}
+			rec := PageRecord{
+				CanonicalURI: canonical.FormatShamelaURI(bookID, vol, pageNum+offset),
+				PointID:      adjPID,
+				BookID:       bookID,
+				Title:        title,
+				Author:       author,
+				Vol:          vol,
+				Page:         pageNum + offset,
+				Body:         strings.Join(adjParts, "\n"),
+			}
+			if offset < 0 {
+				prevPages = append(prevPages, rec)
+			} else {
+				nextPages = append(nextPages, rec)
+			}
+		}
+	}
+
+	return PageContextResponse{
+		CanonicalURI:  uri,
+		Page:          target,
+		PrevPages:     prevPages,
+		NextPages:     nextPages,
+		TOCBreadcrumb: []string{},
+	}, nil
+}
+
+// GetPagesRange fetches a contiguous range of pages [startPage..endPage] (clamped to 50 pages).
+func (s *Store) GetPagesRange(ctx context.Context, bookID, vol, startPage, endPage int) ([]PageRecord, error) {
+	if bookID <= 0 {
+		return nil, fmt.Errorf("book_id must be positive")
+	}
+	if startPage <= 0 {
+		startPage = 1
+	}
+	if endPage < startPage {
+		endPage = startPage
+	}
+	if endPage-startPage+1 > 50 {
+		endPage = startPage + 49
+	}
+	if vol <= 0 {
+		vol = 1
+	}
+
+	if s.mode == SchemaBM25Chunks {
+		var out []PageRecord
+		for p := startPage; p <= endPage; p++ {
+			resp, err := s.getPageBM25Chunks(ctx, bookID, vol, p, 0)
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, resp.Page)
+		}
+		if len(out) == 0 {
+			return nil, fmt.Errorf("book %d vol %d pages %d-%d: %w", bookID, vol, startPage, endPage, ErrNotFound)
+		}
+		return out, nil
+	}
+
+	actualBookID, err := s.ResolveBookID(ctx, bookID)
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT p.book_id, COALESCE(b.shamela_id,0), b.title_ar, COALESCE(b.main_author_name_ar,''), COALESCE(b.main_author_death_hijri,0),
+		        p.vol, p.page_num, p.sequence_num, COALESCE(p.point_id,''), p.body, COALESCE(p.footnotes,'')
+		 FROM pages p
+		 JOIN books b ON b.book_id = p.book_id
+		 WHERE p.book_id = ? AND p.vol = ? AND p.page_num BETWEEN ? AND ?
+		 ORDER BY p.sequence_num ASC`,
+		actualBookID, vol, startPage, endPage,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]PageRecord, 0)
+	for rows.Next() {
+		var r PageRecord
+		var death int
+		if err := rows.Scan(&r.BookID, &r.ShamelaID, &r.Title, &r.Author, &death, &r.Vol, &r.Page, &r.SequenceNum, &r.PointID, &r.Body, &r.Footnotes); err != nil {
+			return nil, err
+		}
+		if isValidHijriYear(death) {
+			r.DeathAH = death
+		}
+		r.CanonicalURI = canonical.FormatShamelaURI(r.BookID, r.Vol, r.Page)
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("book %d vol %d pages %d-%d: %w", actualBookID, vol, startPage, endPage, ErrNotFound)
+	}
+	return out, nil
+}
+
+// GetBookMeta returns bibliographic metadata and optional TOC for bookID (or shamela_id).
+func (s *Store) GetBookMeta(ctx context.Context, bookID int, includeTOC bool) (BookMetaResponse, error) {
+	if bookID <= 0 {
+		return BookMetaResponse{}, fmt.Errorf("book_id must be positive")
+	}
+
+	if s.mode == SchemaBM25Chunks {
+		var b BookSummary
+		err := s.db.QueryRowContext(ctx,
+			`SELECT CAST(book_id AS INTEGER), COALESCE(MAX(title),''), COALESCE(MAX(author),''), COALESCE(MAX(category_ar),''), COUNT(*)
+			 FROM chunks WHERE CAST(book_id AS INTEGER) = ? GROUP BY book_id`, bookID,
+		).Scan(&b.BookID, &b.Title, &b.Author, &b.Category, &b.PageCount)
+		if errors.Is(err, sql.ErrNoRows) {
+			return BookMetaResponse{}, fmt.Errorf("book %d: %w", bookID, ErrNotFound)
+		}
+		if err != nil {
+			return BookMetaResponse{}, err
+		}
+		b.Madhhab = InferMadhhabFromCategory(0, b.Category)
+		b.CanonicalURI = canonical.FormatShamelaURI(b.BookID, 1, 1)
+		return BookMetaResponse{Book: b, TOC: []TOCEntry{}}, nil
+	}
+
+	actualBookID, err := s.ResolveBookID(ctx, bookID)
+	if err != nil {
+		return BookMetaResponse{}, err
+	}
+
+	var b BookSummary
+	var death int
+	var betaka sql.NullString
+	err = s.db.QueryRowContext(ctx,
+		`SELECT book_id, COALESCE(shamela_id,0), title_ar, COALESCE(category_id,0), COALESCE(category_name_ar,''),
+		        COALESCE(madhhab,''), COALESCE(main_author_id,0), COALESCE(main_author_name_ar,''),
+		        COALESCE(main_author_death_hijri,0), page_count, volume_count, betaka_text
+		 FROM books WHERE book_id = ?`, actualBookID,
+	).Scan(
+		&b.BookID, &b.ShamelaID, &b.Title, &b.CategoryID, &b.Category,
+		&b.Madhhab, &b.AuthorID, &b.Author, &death, &b.PageCount, &b.VolumeCount, &betaka,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return BookMetaResponse{}, fmt.Errorf("book %d: %w", bookID, ErrNotFound)
+	}
+	if err != nil {
+		return BookMetaResponse{}, err
+	}
+	if isValidHijriYear(death) {
+		b.DeathAH = death
+	}
+	b.CanonicalURI = canonical.FormatShamelaURI(b.BookID, 1, 1)
+
+	resp := BookMetaResponse{
+		Book:       b,
+		BetakaText: betaka.String,
+	}
+
+	if includeTOC {
+		rows, err := s.db.QueryContext(ctx,
+			`SELECT t.title_id, COALESCE(t.page_id,0), t.parent_id, t.title_text, COALESCE(p.vol, 1), COALESCE(p.page_num, 1)
+			 FROM toc t
+			 LEFT JOIN pages p ON p.book_id = t.book_id AND p.page_id = t.page_id
+			 WHERE t.book_id = ?
+			 ORDER BY COALESCE(p.sequence_num, 0) ASC, t.title_id ASC`, actualBookID,
+		)
+		if err != nil {
+			return BookMetaResponse{}, err
+		}
+		defer rows.Close()
+
+		tocs := make([]TOCEntry, 0)
+		for rows.Next() {
+			var te TOCEntry
+			var pid sql.NullInt64
+			if err := rows.Scan(&te.TitleID, &te.PageID, &pid, &te.TitleText, &te.Vol, &te.Page); err != nil {
+				return BookMetaResponse{}, err
+			}
+			if pid.Valid {
+				v := int(pid.Int64)
+				te.ParentID = &v
+			}
+			te.URI = canonical.FormatShamelaURI(actualBookID, te.Vol, te.Page)
+			tocs = append(tocs, te)
+		}
+		if err := rows.Err(); err != nil {
+			return BookMetaResponse{}, err
+		}
+		resp.TOC = tocs
+	}
+
+	return resp, nil
+}
+
+// FormatCitation formats a scholarly citation with a canonical URI for either a
+// Shamela book page or a Quran verse.
+func (s *Store) FormatCitation(ctx context.Context, req CiteRequest) (CiteResponse, error) {
+	style := strings.ToLower(strings.TrimSpace(req.Style))
+	if style == "" {
+		style = "arabic"
+	}
+
+	var ref canonical.Ref
+	if strings.TrimSpace(req.URI) != "" {
+		parsed, err := canonical.ParseURI(req.URI)
+		if err != nil {
+			return CiteResponse{}, err
+		}
+		ref = parsed
+	} else if req.Surah > 0 && req.Ayah > 0 {
+		parsed, err := canonical.ParseURI(canonical.FormatQuranURI(req.Surah, req.Ayah))
+		if err != nil {
+			return CiteResponse{}, err
+		}
+		ref = parsed
+	} else if req.BookID > 0 {
+		vol := req.Vol
+		if vol <= 0 {
+			vol = 1
+		}
+		page := req.Page
+		if page <= 0 {
+			page = 1
+		}
+		ref = canonical.Ref{
+			Kind:   canonical.KindShamela,
+			URI:    canonical.FormatShamelaURI(req.BookID, vol, page),
+			BookID: req.BookID,
+			Vol:    vol,
+			Page:   page,
+		}
+	} else {
+		return CiteResponse{}, fmt.Errorf("provide uri, (book_id, page), or (surah, ayah)")
+	}
+
+	if ref.Kind == canonical.KindQuran {
+		surahName, _, _ := canonical.SurahInfo(ref.Surah)
+		if s.mode == SchemaNative {
+			var dbName string
+			err := s.db.QueryRowContext(ctx, `SELECT surah_name_ar FROM quran_verses WHERE surah = ? AND ayah = ?`, ref.Surah, ref.Ayah).Scan(&dbName)
+			if err == nil && dbName != "" {
+				surahName = dbName
+			}
+		}
+		var cit string
+		switch style {
+		case "academic":
+			cit = fmt.Sprintf("Al-Qur'an al-Karim, Surah %s (%d:%d) [%s]", surahName, ref.Surah, ref.Ayah, ref.URI)
+		case "markdown":
+			cit = fmt.Sprintf("**القرآن الكريم**، سورة %s (%d:%d) — `%s`", surahName, ref.Surah, ref.Ayah, ref.URI)
+		default:
+			style = "arabic"
+			cit = fmt.Sprintf("القرآن الكريم، سورة %s، الآية %d (%d:%d) [%s]", surahName, ref.Ayah, ref.Surah, ref.Ayah, ref.URI)
+		}
+		return CiteResponse{
+			CanonicalURI: ref.URI,
+			Style:        style,
+			Citation:     cit,
+			Title:        fmt.Sprintf("سورة %s", surahName),
+			Surah:        ref.Surah,
+			Ayah:         ref.Ayah,
+		}, nil
+	}
+
+	meta, err := s.GetBookMeta(ctx, ref.BookID, false)
+	var title, author string
+	var death int
+	actualID := ref.BookID
+	if err == nil {
+		actualID = meta.Book.BookID
+		title = meta.Book.Title
+		author = meta.Book.Author
+		death = meta.Book.DeathAH
+	} else if !errors.Is(err, ErrNotFound) {
+		return CiteResponse{}, err
+	} else {
+		title = fmt.Sprintf("كتاب رقم %d", ref.BookID)
+	}
+	uri := canonical.FormatShamelaURI(actualID, ref.Vol, ref.Page)
+
+	var cit string
+	switch style {
+	case "academic":
+		authorPart := author
+		if authorPart != "" && death > 0 {
+			authorPart = fmt.Sprintf("%s (d. %d AH)", author, death)
+		}
+		if authorPart != "" {
+			cit = fmt.Sprintf("%s, %s, vol. %d, p. %d [%s]", authorPart, title, ref.Vol, ref.Page, uri)
+		} else {
+			cit = fmt.Sprintf("%s, vol. %d, p. %d [%s]", title, ref.Vol, ref.Page, uri)
+		}
+	case "markdown":
+		if author != "" && death > 0 {
+			cit = fmt.Sprintf("%s (ت %d هـ)، *%s*، ج %d ص %d — `%s`", author, death, title, ref.Vol, ref.Page, uri)
+		} else if author != "" {
+			cit = fmt.Sprintf("%s، *%s*، ج %d ص %d — `%s`", author, title, ref.Vol, ref.Page, uri)
+		} else {
+			cit = fmt.Sprintf("*%s*، ج %d ص %d — `%s`", title, ref.Vol, ref.Page, uri)
+		}
+	default:
+		style = "arabic"
+		if author != "" && death > 0 {
+			cit = fmt.Sprintf("%s (ت %d هـ)، %s، ج %d ص %d [%s]", author, death, title, ref.Vol, ref.Page, uri)
+		} else if author != "" {
+			cit = fmt.Sprintf("%s، %s، ج %d ص %d [%s]", author, title, ref.Vol, ref.Page, uri)
+		} else {
+			cit = fmt.Sprintf("%s، ج %d ص %d [%s]", title, ref.Vol, ref.Page, uri)
+		}
+	}
+
+	return CiteResponse{
+		CanonicalURI: uri,
+		Style:        style,
+		Citation:     cit,
+		Title:        title,
+		Author:       author,
+		DeathAH:      death,
+		Vol:          ref.Vol,
+		Page:         ref.Page,
+	}, nil
+}
+
+// Health inspects database integrity, FTS5 readiness, file size, and row counts.
+func (s *Store) Health(ctx context.Context) (HealthReport, error) {
+	rep := HealthReport{
+		Status:     "ok",
+		DBPath:     s.path,
+		SchemaMode: s.mode,
+	}
+	if fi, err := os.Stat(s.path); err == nil {
+		rep.DBSizeMB = float64(fi.Size()) / (1024 * 1024)
+	}
+
+	if s.mode == SchemaBM25Chunks {
+		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks`).Scan(&rep.Pages)
+		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT book_id) FROM chunks WHERE CAST(book_id AS INTEGER) > 0`).Scan(&rep.Books)
+		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks WHERE CAST(book_id AS INTEGER) = 0`).Scan(&rep.QuranCount)
+		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT category_ar) FROM chunks WHERE CAST(book_id AS INTEGER) > 0`).Scan(&rep.Categories)
+		var probe int
+		rep.FTS5Ready = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks WHERE text_norm MATCH '"ا"' LIMIT 1`).Scan(&probe) == nil
+		return rep, nil
+	}
+
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM books`).Scan(&rep.Books)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pages`).Scan(&rep.Pages)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM authors`).Scan(&rep.Authors)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM categories`).Scan(&rep.Categories)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM quran_verses`).Scan(&rep.QuranCount)
+	var probe int
+	rep.FTS5Ready = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pages_fts WHERE pages_fts MATCH '"ا"' LIMIT 1`).Scan(&probe) == nil
+	return rep, nil
+}

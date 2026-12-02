@@ -1,0 +1,589 @@
+{
+  "version": "0.1.0",
+  "generated_at": "2026-12-03",
+  "datasets": {
+    "shamela4": {
+      "repo": "AuthenticIlm/Shamela4_Full_DB",
+      "license": "MIT",
+      "resolve_base": "https://huggingface.co/datasets/AuthenticIlm/Shamela4_Full_DB/resolve/main",
+      "quran_meta_path": "_meta/quran_verses.jsonl"
+    },
+    "shamela_bm25": {
+      "repo": "Maktabati/shamela-bm25",
+      "license": "CC-BY-SA-4.0",
+      "resolve_base": "https://huggingface.co/datasets/Maktabati/shamela-bm25/resolve/main"
+    },
+    "shamela_vectors": {
+      "repo": "Maktabati/shamela-vectors",
+      "license": "CC-BY-4.0",
+      "resolve_base": "https://huggingface.co/datasets/Maktabati/shamela-vectors/resolve/main"
+    }
+  },
+  "packs": [
+    {
+      "name": "mini-smoke",
+      "title": "Mini Smoke Pack (4 Classical Fiqh Primers)",
+      "description": "Compact verified subset across all four Sunni madhhabs for CI, local development, and instant smoke testing (~1.18 MB raw JSONL).",
+      "source_type": "hf_shamela4_jsonl",
+      "source_repo": "AuthenticIlm/Shamela4_Full_DB",
+      "license": "MIT",
+      "book_count": 4,
+      "total_pages": 738,
+      "download_bytes": 1180824,
+      "books": [
+        {
+          "book_id": 8220,
+          "shamela_id": 124336,
+          "title_ar": "مختصر القدوري",
+          "author_ar": "القدوري",
+          "death_hijri": 428,
+          "category_id": 14,
+          "category_ar": "الفقه الحنفي",
+          "madhhab": "hanafi",
+          "pages": 239,
+          "bytes": 455989,
+          "hf_path": "14__الفقه-الحنفي/8220__مختصر-القدوري"
+        },
+        {
+          "book_id": 4244,
+          "shamela_id": 11373,
+          "title_ar": "الرسالة لابن أبي زيد القيرواني",
+          "author_ar": "ابن أبي زيد القيرواني",
+          "death_hijri": 386,
+          "category_id": 15,
+          "category_ar": "الفقه المالكي",
+          "madhhab": "maliki",
+          "pages": 202,
+          "bytes": 266051,
+          "hf_path": "15__الفقه-المالكي/4244__الرسالة-لابن-أبي-زيد-القيرواني"
+        },
+        {
+          "book_id": 4241,
+          "shamela_id": 11370,
+          "title_ar": "متن أبي شجاع المسمى الغاية والتقريب",
+          "author_ar": "أبو شجاع",
+          "death_hijri": 593,
+          "category_id": 16,
+          "category_ar": "الفقه الشافعي",
+          "madhhab": "shafii",
+          "pages": 57,
+          "bytes": 95161,
+          "hf_path": "16__الفقه-الشافعي/4241__متن-أبي-شجاع-المسمى-الغاية-والتقريب"
+        },
+        {
+          "book_id": 1671,
+          "shamela_id": 2977,
+          "title_ar": "مختصر الخرقى",
+          "author_ar": "الخرقي",
+          "death_hijri": 334,
+          "category_id": 17,
+          "category_ar": "الفقه الحنبلي",
+          "madhhab": "hanbali",
+          "pages": 240,
+          "bytes": 363623,
+          "hf_path": "17__الفقه-الحنبلي/1671__مختصر-الخرقى"
+        }
+      ]
+    },
+    {
+      "name": "core-tafsir",
+      "title": "Core Tafsir Pack (6 Mother Exegesis Works)",
+      "description": "Six foundational classical and modern Sunni tafsir works: al-Tabari, Ibn Kathir, al-Qurtubi, al-Baghawi, al-Jalalayn, and al-Sa'di.",
+      "source_type": "hf_shamela4_jsonl",
+      "source_repo": "AuthenticIlm/Shamela4_Full_DB",
+      "license": "MIT",
+      "book_count": 6,
+      "total_pages": 41403,
+      "download_bytes": 134097883,
+      "books": [
+        {
+          "book_id": 2839,
+          "shamela_id": 7798,
+          "title_ar": "تفسير الطبري جامع البيان - ت التركي",
+          "author_ar": "ابن جرير الطبري",
+          "death_hijri": 310,
+          "category_id": 3,
+          "category_ar": "التفسير",
+          "madhhab": "tafsir",
+          "pages": 16700,
+          "bytes": 48280325,
+          "hf_path": "03__التفسير/2839__تفسير-الطبري-جامع-البيان-ت-التركي"
+        },
+        {
+          "book_id": 2994,
+          "shamela_id": 8473,
+          "title_ar": "تفسير ابن كثير - ت السلامة",
+          "author_ar": "ابن كثير",
+          "death_hijri": 774,
+          "category_id": 3,
+          "category_ar": "التفسير",
+          "madhhab": "tafsir",
+          "pages": 4588,
+          "bytes": 20083834,
+          "hf_path": "03__التفسير/2994__تفسير-ابن-كثير-ت-السلامة"
+        },
+        {
+          "book_id": 5614,
+          "shamela_id": 20855,
+          "title_ar": "تفسير القرطبي = الجامع لأحكام القرآن",
+          "author_ar": "القرطبي",
+          "death_hijri": 671,
+          "category_id": 3,
+          "category_ar": "التفسير",
+          "madhhab": "tafsir",
+          "pages": 7453,
+          "bytes": 36096340,
+          "hf_path": "03__التفسير/5614__تفسير-القرطبي-الجامع-لأحكام-القرآن"
+        },
+        {
+          "book_id": 36,
+          "shamela_id": 41,
+          "title_ar": "تفسير البغوي - طيبة",
+          "author_ar": "البغوي، أبو محمد",
+          "death_hijri": 516,
+          "category_id": 3,
+          "category_ar": "التفسير",
+          "madhhab": "tafsir",
+          "pages": 3553,
+          "bytes": 16777275,
+          "hf_path": "03__التفسير/36__تفسير-البغوي-طيبة"
+        },
+        {
+          "book_id": 4718,
+          "shamela_id": 12876,
+          "title_ar": "تفسير الجلالين",
+          "author_ar": "المحلي، جلال الدين",
+          "death_hijri": 864,
+          "category_id": 3,
+          "category_ar": "التفسير",
+          "madhhab": "tafsir",
+          "pages": 6934,
+          "bytes": 4863646,
+          "hf_path": "03__التفسير/4718__تفسير-الجلالين"
+        },
+        {
+          "book_id": 37,
+          "shamela_id": 42,
+          "title_ar": "تفسير السعدي = تيسير الكريم الرحمن",
+          "author_ar": "عبد الرحمن السعدي",
+          "death_hijri": 1376,
+          "category_id": 3,
+          "category_ar": "التفسير",
+          "madhhab": "tafsir",
+          "pages": 2175,
+          "bytes": 7996463,
+          "hf_path": "03__التفسير/37__تفسير-السعدي-تيسير-الكريم-الرحمن"
+        }
+      ]
+    },
+    {
+      "name": "kutub-tisah",
+      "title": "Kutub al-Tis'ah + Major Syarah Pack",
+      "description": "All nine canonical Sunni hadith collections plus Fath al-Bari (Ibn Hajar) and Sharh Sahih Muslim (al-Nawawi).",
+      "source_type": "hf_shamela4_jsonl",
+      "source_repo": "AuthenticIlm/Shamela4_Full_DB",
+      "license": "MIT",
+      "book_count": 11,
+      "total_pages": 78730,
+      "download_bytes": 201051186,
+      "books": [
+        {
+          "book_id": 1167,
+          "shamela_id": 1284,
+          "title_ar": "صحيح البخاري - ط التأصيل",
+          "author_ar": "البخاري",
+          "death_hijri": 256,
+          "category_id": 6,
+          "category_ar": "كتب السنة",
+          "madhhab": "hadith",
+          "pages": 4719,
+          "bytes": 14409606,
+          "hf_path": "06__كتب-السنة/1167__صحيح-البخاري-ط-التأصيل"
+        },
+        {
+          "book_id": 1481,
+          "shamela_id": 1727,
+          "title_ar": "صحيح مسلم - ت عبد الباقي",
+          "author_ar": "مسلم",
+          "death_hijri": 261,
+          "category_id": 6,
+          "category_ar": "كتب السنة",
+          "madhhab": "hadith",
+          "pages": 7495,
+          "bytes": 9951592,
+          "hf_path": "06__كتب-السنة/1481__صحيح-مسلم-ت-عبد-الباقي"
+        },
+        {
+          "book_id": 1480,
+          "shamela_id": 1726,
+          "title_ar": "سنن أبي داود - ت محيي الدين عبد الحميد",
+          "author_ar": "أبو داود",
+          "death_hijri": 275,
+          "category_id": 6,
+          "category_ar": "كتب السنة",
+          "madhhab": "hadith",
+          "pages": 7207,
+          "bytes": 6742045,
+          "hf_path": "06__كتب-السنة/1480__سنن-أبي-داود-ت-محيي-الدين-عبد-الحميد"
+        },
+        {
+          "book_id": 1279,
+          "shamela_id": 1435,
+          "title_ar": "سنن الترمذي - ت شاكر",
+          "author_ar": "الترمذي",
+          "death_hijri": 279,
+          "category_id": 6,
+          "category_ar": "كتب السنة",
+          "madhhab": "hadith",
+          "pages": 6463,
+          "bytes": 7043953,
+          "hf_path": "06__كتب-السنة/1279__سنن-الترمذي-ت-شاكر"
+        },
+        {
+          "book_id": 1197,
+          "shamela_id": 1339,
+          "title_ar": "سنن النسائي - ط الرسالة",
+          "author_ar": "النسائي",
+          "death_hijri": 303,
+          "category_id": 6,
+          "category_ar": "كتب السنة",
+          "madhhab": "hadith",
+          "pages": 4032,
+          "bytes": 12088419,
+          "hf_path": "06__كتب-السنة/1197__سنن-النسائي-ط-الرسالة"
+        },
+        {
+          "book_id": 1095,
+          "shamela_id": 1198,
+          "title_ar": "سنن ابن ماجه - ت عبد الباقي",
+          "author_ar": "ابن ماجه",
+          "death_hijri": 273,
+          "category_id": 6,
+          "category_ar": "كتب السنة",
+          "madhhab": "hadith",
+          "pages": 5910,
+          "bytes": 5958610,
+          "hf_path": "06__كتب-السنة/1095__سنن-ابن-ماجه-ت-عبد-الباقي"
+        },
+        {
+          "book_id": 1468,
+          "shamela_id": 1699,
+          "title_ar": "موطأ مالك - رواية يحيى - ت عبد الباقي",
+          "author_ar": "مالك بن أنس",
+          "death_hijri": 179,
+          "category_id": 6,
+          "category_ar": "كتب السنة",
+          "madhhab": "hadith",
+          "pages": 2643,
+          "bytes": 2774226,
+          "hf_path": "06__كتب-السنة/1468__موطأ-مالك-رواية-يحيى-ت-عبد-الباقي"
+        },
+        {
+          "book_id": 6193,
+          "shamela_id": 25794,
+          "title_ar": "مسند أحمد - ط الرسالة",
+          "author_ar": "أحمد بن حنبل",
+          "death_hijri": 241,
+          "category_id": 6,
+          "category_ar": "كتب السنة",
+          "madhhab": "hadith",
+          "pages": 23339,
+          "bytes": 61714445,
+          "hf_path": "06__كتب-السنة/6193__مسند-أحمد-ط-الرسالة"
+        },
+        {
+          "book_id": 5869,
+          "shamela_id": 21795,
+          "title_ar": "مسند الدارمي - ت حسين أسد",
+          "author_ar": "الدارمي",
+          "death_hijri": 255,
+          "category_id": 6,
+          "category_ar": "كتب السنة",
+          "madhhab": "hadith",
+          "pages": 4840,
+          "bytes": 4081876,
+          "hf_path": "06__كتب-السنة/5869__مسند-الدارمي-ت-حسين-أسد"
+        },
+        {
+          "book_id": 1455,
+          "shamela_id": 1673,
+          "title_ar": "فتح الباري بشرح البخاري - ط السلفية",
+          "author_ar": "ابن حجر العسقلاني",
+          "death_hijri": 852,
+          "category_id": 7,
+          "category_ar": "شروح الحديث",
+          "madhhab": "hadith",
+          "pages": 7996,
+          "bytes": 63949818,
+          "hf_path": "07__شروح-الحديث/1455__فتح-الباري-بشرح-البخاري-ط-السلفية"
+        },
+        {
+          "book_id": 1473,
+          "shamela_id": 1711,
+          "title_ar": "شرح النووي على مسلم",
+          "author_ar": "النووي",
+          "death_hijri": 676,
+          "category_id": 7,
+          "category_ar": "شروح الحديث",
+          "madhhab": "hadith",
+          "pages": 4086,
+          "bytes": 12336596,
+          "hf_path": "07__شروح-الحديث/1473__شرح-النووي-على-مسلم"
+        }
+      ]
+    },
+    {
+      "name": "four-madhahib",
+      "title": "Four Madhahib Mu'tamad Fiqh Pack",
+      "description": "Twelve authoritative classical fiqh references across the Hanafi, Maliki, Shafi'i, and Hanbali schools.",
+      "source_type": "hf_shamela4_jsonl",
+      "source_repo": "AuthenticIlm/Shamela4_Full_DB",
+      "license": "MIT",
+      "book_count": 12,
+      "total_pages": 46873,
+      "download_bytes": 202698971,
+      "books": [
+        {
+          "book_id": 4404,
+          "shamela_id": 11820,
+          "title_ar": "الهداية في شرح بداية المبتدي",
+          "author_ar": "المرغيناني",
+          "death_hijri": 593,
+          "category_id": 14,
+          "category_ar": "الفقه الحنفي",
+          "madhhab": "hanafi",
+          "pages": 1246,
+          "bytes": 3542037,
+          "hf_path": "14__الفقه-الحنفي/4404__الهداية-في-شرح-بداية-المبتدي"
+        },
+        {
+          "book_id": 2874,
+          "shamela_id": 8183,
+          "title_ar": "بدائع الصنائع في ترتيب الشرائع",
+          "author_ar": "الكاساني",
+          "death_hijri": 587,
+          "category_id": 14,
+          "category_ar": "الفقه الحنفي",
+          "madhhab": "hanafi",
+          "pages": 2127,
+          "bytes": 24086031,
+          "hf_path": "14__الفقه-الحنفي/2874__بدائع-الصنائع-في-ترتيب-الشرائع"
+        },
+        {
+          "book_id": 5775,
+          "shamela_id": 21613,
+          "title_ar": "حاشية ابن عابدين = رد المحتار - ط الحلبي",
+          "author_ar": "ابن عابدين",
+          "death_hijri": 1252,
+          "category_id": 14,
+          "category_ar": "الفقه الحنفي",
+          "madhhab": "hanafi",
+          "pages": 4257,
+          "bytes": 39835365,
+          "hf_path": "14__الفقه-الحنفي/5775__حاشية-ابن-عابدين-رد-المحتار-ط-الحلبي"
+        },
+        {
+          "book_id": 566,
+          "shamela_id": 587,
+          "title_ar": "المدونة",
+          "author_ar": "مالك بن أنس",
+          "death_hijri": 179,
+          "category_id": 15,
+          "category_ar": "الفقه المالكي",
+          "madhhab": "maliki",
+          "pages": 2437,
+          "bytes": 15287961,
+          "hf_path": "15__الفقه-المالكي/566__المدونة"
+        },
+        {
+          "book_id": 5841,
+          "shamela_id": 21739,
+          "title_ar": "بداية المجتهد ونهاية المقتصد",
+          "author_ar": "ابن رشد الحفيد",
+          "death_hijri": 595,
+          "category_id": 15,
+          "category_ar": "الفقه المالكي",
+          "madhhab": "maliki",
+          "pages": 945,
+          "bytes": 5217365,
+          "hf_path": "15__الفقه-المالكي/5841__بداية-المجتهد-ونهاية-المقتصد"
+        },
+        {
+          "book_id": 1476,
+          "shamela_id": 1717,
+          "title_ar": "الذخيرة للقرافي",
+          "author_ar": "القرافي",
+          "death_hijri": 684,
+          "category_id": 15,
+          "category_ar": "الفقه المالكي",
+          "madhhab": "maliki",
+          "pages": 5319,
+          "bytes": 20652171,
+          "hf_path": "15__الفقه-المالكي/1476__الذخيرة-للقرافي"
+        },
+        {
+          "book_id": 1446,
+          "shamela_id": 1655,
+          "title_ar": "الأم للشافعي - ط الفكر",
+          "author_ar": "الشافعي",
+          "death_hijri": 204,
+          "category_id": 16,
+          "category_ar": "الفقه الشافعي",
+          "madhhab": "shafii",
+          "pages": 2232,
+          "bytes": 18762731,
+          "hf_path": "16__الفقه-الشافعي/1446__الأم-للشافعي-ط-الفكر"
+        },
+        {
+          "book_id": 1618,
+          "shamela_id": 2186,
+          "title_ar": "المجموع شرح المهذب - ط المنيرية",
+          "author_ar": "النووي",
+          "death_hijri": 676,
+          "category_id": 16,
+          "category_ar": "الفقه الشافعي",
+          "madhhab": "shafii",
+          "pages": 4869,
+          "bytes": 21760531,
+          "hf_path": "16__الفقه-الشافعي/1618__المجموع-شرح-المهذب-ط-المنيرية"
+        },
+        {
+          "book_id": 4487,
+          "shamela_id": 12096,
+          "title_ar": "منهاج الطالبين وعمدة المفتين في الفقه",
+          "author_ar": "النووي",
+          "death_hijri": 676,
+          "category_id": 16,
+          "category_ar": "الفقه الشافعي",
+          "madhhab": "shafii",
+          "pages": 406,
+          "bytes": 797495,
+          "hf_path": "16__الفقه-الشافعي/4487__منهاج-الطالبين-وعمدة-المفتين-في-الفقه"
+        },
+        {
+          "book_id": 2437,
+          "shamela_id": 6910,
+          "title_ar": "المغني لابن قدامة - ت التركي",
+          "author_ar": "ابن قدامة",
+          "death_hijri": 620,
+          "category_id": 17,
+          "category_ar": "الفقه الحنبلي",
+          "madhhab": "hanbali",
+          "pages": 7955,
+          "bytes": 30834348,
+          "hf_path": "17__الفقه-الحنبلي/2437__المغني-لابن-قدامة-ت-التركي"
+        },
+        {
+          "book_id": 5570,
+          "shamela_id": 19228,
+          "title_ar": "الإنصاف في معرفة الراجح من الخلاف - ت التركي",
+          "author_ar": "المرداوي",
+          "death_hijri": 885,
+          "category_id": 17,
+          "category_ar": "الفقه الحنبلي",
+          "madhhab": "hanbali",
+          "pages": 14346,
+          "bytes": 20316102,
+          "hf_path": "17__الفقه-الحنبلي/5570__الإنصاف-في-معرفة-الراجح-من-الخلاف-ت-التركي"
+        },
+        {
+          "book_id": 1456,
+          "shamela_id": 1679,
+          "title_ar": "الروض المربع شرح زاد المستقنع - ط المؤيد والرسالة",
+          "author_ar": "البهوتي",
+          "death_hijri": 1051,
+          "category_id": 17,
+          "category_ar": "الفقه الحنبلي",
+          "madhhab": "hanbali",
+          "pages": 734,
+          "bytes": 1606834,
+          "hf_path": "17__الفقه-الحنبلي/1456__الروض-المربع-شرح-زاد-المستقنع-ط-المؤيد-والرسالة"
+        }
+      ]
+    },
+    {
+      "name": "full-shamela",
+      "title": "Full Shamela Corpus (8,589 Books + 6,236 Quran Verses)",
+      "description": "Complete pre-built SQLite FTS5 BM25 database (12,338,231 indexed chunks) streamed and decompressed directly from Maktabati/shamela-bm25.",
+      "source_type": "hf_zst_sqlite",
+      "source_repo": "Maktabati/shamela-bm25",
+      "license": "CC-BY-SA-4.0",
+      "book_count": 8589,
+      "chunk_count": 12338231,
+      "download_bytes": 6892473552,
+      "uncompressed_bytes_estimate": 24696061952,
+      "zst_parts": [
+        {
+          "filename": "bm25_shamela.db.zst.aa",
+          "size": 524288000,
+          "sha256": "f9c4578df7e4bfd61d00c5adec3e1f094d1ce620821989063c50d1a7214d40a8"
+        },
+        {
+          "filename": "bm25_shamela.db.zst.ab",
+          "size": 524288000,
+          "sha256": "2046822b56d4e87f611f0b3d16988e7b08292be07ce2e09a596bccef4bc48f95"
+        },
+        {
+          "filename": "bm25_shamela.db.zst.ac",
+          "size": 524288000,
+          "sha256": "0eff9b66684d5ce400750a756eaf67c3828fa524c00789bd6393b595e4782707"
+        },
+        {
+          "filename": "bm25_shamela.db.zst.ad",
+          "size": 524288000,
+          "sha256": "8b3613159b48ab10c1a64dd2fc2c23dbdcf7f180fd28a011de55527908dd2f3c"
+        },
+        {
+          "filename": "bm25_shamela.db.zst.ae",
+          "size": 524288000,
+          "sha256": "a68fdbf15934fe3ca1a3b6cc2abf553e4060878d17eed2473a5f2c716d92dc9e"
+        },
+        {
+          "filename": "bm25_shamela.db.zst.af",
+          "size": 524288000,
+          "sha256": "a1cf8294b5db1123004397c181a826153c267d524225b4ec4afa8659936dc335"
+        },
+        {
+          "filename": "bm25_shamela.db.zst.ag",
+          "size": 524288000,
+          "sha256": "8a255b77969e507d5fa5338bdcdc4c09f8d57b3b8a636f215407b2dcfc0437d3"
+        },
+        {
+          "filename": "bm25_shamela.db.zst.ah",
+          "size": 524288000,
+          "sha256": "25f5491a6ea8e766f48c2a35b3ca15446bcd4fc91e78db1c0a185609349f9c3a"
+        },
+        {
+          "filename": "bm25_shamela.db.zst.ai",
+          "size": 524288000,
+          "sha256": "ced384e25c6f1ec5203f4002a8e998a23308faf197c410c5f656538dcc76c301"
+        },
+        {
+          "filename": "bm25_shamela.db.zst.aj",
+          "size": 524288000,
+          "sha256": "6773d2e9c24c086600e69fe92e486746301d9d74a99ca4d279cdd993ea8b9faa"
+        },
+        {
+          "filename": "bm25_shamela.db.zst.ak",
+          "size": 524288000,
+          "sha256": "12b251f7b5a7470be13d42fc28e85bef1208568a50c55389b2d9171edced08a6"
+        },
+        {
+          "filename": "bm25_shamela.db.zst.al",
+          "size": 524288000,
+          "sha256": "10e333a5849d36f1b4c780583be83e94ce9c3b93ac8270dd8d8f3368882fd35f"
+        },
+        {
+          "filename": "bm25_shamela.db.zst.am",
+          "size": 524288000,
+          "sha256": "1eac8759d5f521837c7ca1087023f78cbc6a6e32beb5cbeb0014807b42b2131a"
+        },
+        {
+          "filename": "bm25_shamela.db.zst.an",
+          "size": 76729552,
+          "sha256": "c5902a0eef8804d45c5320cfb7979039a3abc1ffc793d644afa57ee905056535"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,330 @@
+package store_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/ridloabelian/shamela-engine/internal/store"
+	"github.com/ridloabelian/shamela-engine/internal/testutil"
+)
+
+func TestNativeStoreSearchAndFilters(t *testing.T) {
+	st := testutil.NewNativeTestStore(t)
+	ctx := context.Background()
+
+	t.Run("health check", func(t *testing.T) {
+		h, err := st.Health(ctx)
+		if err != nil {
+			t.Fatalf("Health: %v", err)
+		}
+		if h.SchemaMode != store.SchemaNative || !h.FTS5Ready {
+			t.Fatalf("unexpected health: %+v", h)
+		}
+		if h.Books != 6 || h.QuranCount != 8 || h.Pages < 20 {
+			t.Fatalf("unexpected counts: %+v", h)
+		}
+	})
+
+	t.Run("search with stem recall and canonical URI", func(t *testing.T) {
+		resp, err := st.SearchPages(ctx, store.SearchRequest{Query: "الطهارة الماء"})
+		if err != nil {
+			t.Fatalf("SearchPages: %v", err)
+		}
+		if resp.Count == 0 {
+			t.Fatal("expected >0 hits")
+		}
+		for _, h := range resp.Hits {
+			if !strings.HasPrefix(h.CanonicalURI, "shamela:") {
+				t.Fatalf("missing canonical_uri: %+v", h)
+			}
+			if h.BM25Score <= 0 {
+				t.Fatalf("expected positive BM25Score, got %f", h.BM25Score)
+			}
+		}
+	})
+
+	t.Run("exact phrase and boolean filters", func(t *testing.T) {
+		resp, err := st.SearchPages(ctx, store.SearchRequest{
+			Query:   `"الماء الدائم"`,
+			Madhhab: "hanafi",
+		})
+		if err != nil {
+			t.Fatalf("SearchPages hanafi phrase: %v", err)
+		}
+		if resp.Count == 0 {
+			t.Fatal("expected hit in Hanafi al-Quduri")
+		}
+		for _, h := range resp.Hits {
+			if h.BookID != 8220 || h.Madhhab != "hanafi" {
+				t.Fatalf("unexpected book/madhhab in filtered search: %+v", h)
+			}
+		}
+	})
+
+	t.Run("death_ah range excludes 99999 sentinel and out-of-range scholars", func(t *testing.T) {
+		resp, err := st.SearchPages(ctx, store.SearchRequest{
+			Query:      "الله",
+			DeathAHMin: 150,
+			DeathAHMax: 400,
+			Limit:      50,
+		})
+		if err != nil {
+			t.Fatalf("SearchPages period filter: %v", err)
+		}
+		if resp.Count == 0 {
+			t.Fatal("expected hits between 150 and 400 AH")
+		}
+		for _, h := range resp.Hits {
+			if h.DeathAH < 150 || h.DeathAH > 400 || h.BookID == 1009 || h.BookID == 4241 || h.BookID == 8220 {
+				t.Fatalf("period filter leaked book %d (death=%d)", h.BookID, h.DeathAH)
+			}
+		}
+	})
+
+	t.Run("include_quran returns quran canonical URI", func(t *testing.T) {
+		resp, err := st.SearchPages(ctx, store.SearchRequest{
+			Query:        "الكرسي",
+			IncludeQuran: true,
+		})
+		if err != nil {
+			t.Fatalf("SearchPages quran: %v", err)
+		}
+		foundQuran := false
+		for _, h := range resp.Hits {
+			if h.CanonicalURI == "quran:2:255" && h.Kind == "quran" {
+				foundQuran = true
+			}
+		}
+		if !foundQuran {
+			t.Fatalf("expected quran:2:255 hit, got: %+v", resp.Hits)
+		}
+	})
+
+	t.Run("include_quran with metadata filter preserves limit and offset pagination", func(t *testing.T) {
+		p0, err := st.SearchPages(ctx, store.SearchRequest{
+			Query:        "الماء",
+			Madhhab:      "shafii",
+			IncludeQuran: true,
+			Limit:        1,
+			Offset:       0,
+		})
+		if err != nil {
+			t.Fatalf("page 0 err: %v", err)
+		}
+		p1, err := st.SearchPages(ctx, store.SearchRequest{
+			Query:        "الماء",
+			Madhhab:      "shafii",
+			IncludeQuran: true,
+			Limit:        1,
+			Offset:       1,
+		})
+		if err != nil {
+			t.Fatalf("page 1 err: %v", err)
+		}
+		if p0.Count != 1 || p1.Count != 1 {
+			t.Fatalf("expected 1 hit per page, got p0=%d p1=%d", p0.Count, p1.Count)
+		}
+		if p0.Hits[0].CanonicalURI == p1.Hits[0].CanonicalURI {
+			t.Fatalf("offset=1 returned same hit as offset=0: %s", p1.Hits[0].CanonicalURI)
+		}
+	})
+
+	t.Run("books by period excludes 99999 sentinel", func(t *testing.T) {
+		books, err := st.BooksByPeriod(ctx, 0, 0, 4, 20, 0) // 4th century AH: 301..400
+		if err != nil {
+			t.Fatalf("BooksByPeriod: %v", err)
+		}
+		if len(books) != 2 { // 1671 (334 AH) and 4244 (386 AH)
+			t.Fatalf("expected 2 books in 4th century AH, got %d: %+v", len(books), books)
+		}
+	})
+
+	t.Run("categories and authors", func(t *testing.T) {
+		cats, err := st.ListCategories(ctx)
+		if err != nil || len(cats) < 4 {
+			t.Fatalf("ListCategories err=%v len=%d", err, len(cats))
+		}
+		authors, err := st.SearchAuthors(ctx, store.AuthorFilter{DeathAHMin: 200, DeathAHMax: 450})
+		if err != nil || len(authors) == 0 {
+			t.Fatalf("SearchAuthors err=%v len=%d", err, len(authors))
+		}
+		for _, a := range authors {
+			if a.DeathAH == 99999 || a.DeathAH < 200 || a.DeathAH > 450 {
+				t.Fatalf("invalid death date in filtered authors: %+v", a)
+			}
+		}
+	})
+}
+
+func TestReaderAndCitations(t *testing.T) {
+	st := testutil.NewNativeTestStore(t)
+	ctx := context.Background()
+
+	t.Run("GetPage with context and TOC breadcrumb", func(t *testing.T) {
+		res, err := st.GetPage(ctx, 4241, 1, 3, 1)
+		if err != nil {
+			t.Fatalf("GetPage: %v", err)
+		}
+		if res.CanonicalURI != "shamela:4241:1:3" {
+			t.Fatalf("CanonicalURI = %q", res.CanonicalURI)
+		}
+		if len(res.PrevPages) != 1 || res.PrevPages[0].Page != 2 {
+			t.Fatalf("unexpected PrevPages: %+v", res.PrevPages)
+		}
+		if len(res.NextPages) != 1 || res.NextPages[0].Page != 4 {
+			t.Fatalf("unexpected NextPages: %+v", res.NextPages)
+		}
+		if len(res.TOCBreadcrumb) == 0 || res.TOCBreadcrumb[0] != "كتاب الطهارة" {
+			t.Fatalf("unexpected TOCBreadcrumb: %+v", res.TOCBreadcrumb)
+		}
+	})
+
+	t.Run("GetPage resolves shamela_id alias and multi-volume", func(t *testing.T) {
+		// 1655 is shamela_id of book_id 1446 (Al-Umm)
+		res, err := st.GetPage(ctx, 1655, 2, 143, 1)
+		if err != nil {
+			t.Fatalf("GetPage via shamela_id: %v", err)
+		}
+		if res.Page.BookID != 1446 || res.Page.ShamelaID != 1655 || res.CanonicalURI != "shamela:1446:2:143" {
+			t.Fatalf("unexpected page: %+v", res.Page)
+		}
+		if len(res.PrevPages) != 1 || res.PrevPages[0].Page != 142 {
+			t.Fatalf("unexpected prev_pages: %+v", res.PrevPages)
+		}
+		if len(res.NextPages) != 1 || res.NextPages[0].Page != 144 {
+			t.Fatalf("unexpected next_pages: %+v", res.NextPages)
+		}
+	})
+
+	t.Run("GetPagesRange", func(t *testing.T) {
+		pages, err := st.GetPagesRange(ctx, 1446, 2, 142, 144)
+		if err != nil {
+			t.Fatalf("GetPagesRange: %v", err)
+		}
+		if len(pages) != 3 {
+			t.Fatalf("got %d pages, want 3", len(pages))
+		}
+	})
+
+	t.Run("GetBookMeta with TOC", func(t *testing.T) {
+		meta, err := st.GetBookMeta(ctx, 4241, true)
+		if err != nil {
+			t.Fatalf("GetBookMeta: %v", err)
+		}
+		if meta.Book.CanonicalURI != "shamela:4241:1:1" || len(meta.TOC) == 0 {
+			t.Fatalf("unexpected meta: %+v", meta)
+		}
+	})
+
+	t.Run("GetPage missing returns ErrNotFound", func(t *testing.T) {
+		_, err := st.GetPage(ctx, 4241, 1, 9999, 1)
+		if !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound, got %v", err)
+		}
+	})
+
+	t.Run("FormatCitation book and quran", func(t *testing.T) {
+		c1, err := st.FormatCitation(ctx, store.CiteRequest{BookID: 1446, Vol: 2, Page: 143, Style: "arabic"})
+		if err != nil {
+			t.Fatalf("FormatCitation book: %v", err)
+		}
+		if c1.CanonicalURI != "shamela:1446:2:143" || !strings.Contains(c1.Citation, "204") {
+			t.Fatalf("unexpected citation: %+v", c1)
+		}
+
+		c2, err := st.FormatCitation(ctx, store.CiteRequest{URI: "quran:2:255", Style: "academic"})
+		if err != nil {
+			t.Fatalf("FormatCitation quran: %v", err)
+		}
+		if c2.CanonicalURI != "quran:2:255" || !strings.Contains(c2.Citation, "2:255") {
+			t.Fatalf("unexpected quran citation: %+v", c2)
+		}
+	})
+}
+
+func TestBM25ChunksCompatStore(t *testing.T) {
+	st := testutil.NewBM25ChunksTestStore(t)
+	ctx := context.Background()
+
+	if st.Mode() != store.SchemaBM25Chunks {
+		t.Fatalf("mode = %s, want bm25_chunks", st.Mode())
+	}
+
+	h, err := st.Health(ctx)
+	if err != nil {
+		t.Fatalf("Health: %v", err)
+	}
+	if !h.FTS5Ready || h.Books != 6 || h.QuranCount != 8 {
+		t.Fatalf("unexpected chunks health: %+v", h)
+	}
+
+	resp, err := st.SearchPages(ctx, store.SearchRequest{Query: "الطهارة", Madhhab: "shafii"})
+	if err != nil {
+		t.Fatalf("SearchPages chunks: %v", err)
+	}
+	if resp.Count == 0 {
+		t.Fatal("expected hits in chunks mode")
+	}
+	for _, hit := range resp.Hits {
+		if !strings.HasPrefix(hit.CanonicalURI, "shamela:") || hit.PointID == "" {
+			t.Fatalf("unexpected chunks hit: %+v", hit)
+		}
+	}
+
+	qResp, err := st.SearchPages(ctx, store.SearchRequest{Query: "الحي القيوم", IncludeQuran: true})
+	if err != nil {
+		t.Fatalf("SearchPages chunks quran: %v", err)
+	}
+	if qResp.Count == 0 || qResp.Hits[0].CanonicalURI != "quran:2:255" {
+		t.Fatalf("expected quran:2:255 hit in chunks mode, got %+v", qResp.Hits)
+	}
+
+	pg, err := st.GetPage(ctx, 1446, 2, 143, 1)
+	if err != nil {
+		t.Fatalf("GetPage chunks: %v", err)
+	}
+	if pg.CanonicalURI != "shamela:1446:2:143" || len(pg.PrevPages) != 1 || len(pg.NextPages) != 1 {
+		t.Fatalf("unexpected chunks page context: %+v", pg)
+	}
+}
+
+func BenchmarkSearchBM25(b *testing.B) {
+	st := testutil.NewNativeTestStore(b)
+	ctx := context.Background()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := st.SearchPages(ctx, store.SearchRequest{Query: "الطهارة الماء", Limit: 20}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkSearchFiltered(b *testing.B) {
+	st := testutil.NewNativeTestStore(b)
+	ctx := context.Background()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := st.SearchPages(ctx, store.SearchRequest{
+			Query:      "الطهارة",
+			Madhhab:    "shafii",
+			DeathAHMin: 150,
+			DeathAHMax: 600,
+			Limit:      20,
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkGetPage(b *testing.B) {
+	st := testutil.NewNativeTestStore(b)
+	ctx := context.Background()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := st.GetPage(ctx, 1446, 2, 143, 1); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
