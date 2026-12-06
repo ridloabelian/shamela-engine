@@ -20,9 +20,9 @@
   - Runs strictly on SQLite FTS5 BM25 by default (zero vector dependencies).
   - Enables `VectorBackend` + **Reciprocal Rank Fusion (RRF)** (`k = 60`) via `--hybrid` with either a **Qdrant** collection (`Maktabati/shamela-vectors`) or a lightweight pure-Go **int8 scalar-quantized `.svec` index**.
 - **3 Interfaces in 1 Binary (`cmd/shamela-engine`)**:
-  1. **CLI**: `pack list|pull`, `search`, `page`, `cite`
-  2. **MCP Server (`shamela-engine mcp`)**: 10 read-only tools over `stdio` or Streamable HTTP
-  3. **REST API (`shamela-engine serve --listen :8090`)**: JSON endpoints, `/openapi.json` (OpenAPI 3.1.0), `/health`, and `/metrics` (Prometheus text v0.0.4)
+  1. **CLI**: `pack list|pull`, `search`, `page`, `quran`, `books`, `authors`, `categories`, `health`, `cite`
+  2. **MCP Server (`shamela-engine mcp` or `serve --with-mcp`)**: 12 read-only tools over `stdio` or Streamable HTTP
+  3. **REST API (`shamela-engine serve --listen :8090`)**: JSON endpoints, `/openapi.json` (OpenAPI 3.1.0), `/health`, `/metrics` (Prometheus text v0.0.4), optional CORS, and optional mounted `/mcp`
 
 ---
 
@@ -47,13 +47,22 @@ Users do not need to download the entire 23 GB corpus upfront. Select the pack m
 | `core-tafsir` | 6 | 41,403 pages | 127.89 MiB | `AuthenticIlm/Shamela4_Full_DB` (MIT) |
 | `kutub-tisah` | 11 | 78,730 pages | 191.74 MiB | `AuthenticIlm/Shamela4_Full_DB` (MIT) |
 | `four-madhahib` | 12 | 46,873 pages | 193.31 MiB | `AuthenticIlm/Shamela4_Full_DB` (MIT) |
+| `aqeedah-usul` | 8 | 5,416 pages | 17.15 MiB | `AuthenticIlm/Shamela4_Full_DB` (MIT) |
 | `full-shamela` | 8,589 | 12,338,231 chunks | 6.42 GiB (`.zst` stream -> ~23 GiB SQLite) | `Maktabati/shamela-bm25` (CC-BY-SA-4.0) |
 
-Pass `--with-quran` on JSONL packs to ingest all **6,236 Quran verses** (`_meta/quran_verses.jsonl`). All `AuthenticIlm/Shamela4_Full_DB` files and `Maktabati/shamela-bm25` `.zst` parts verify SHA-256 checksums automatically during download.
+Pass `--with-quran` on JSONL packs to ingest all **6,236 Quran verses** (`_meta/quran_verses.jsonl`), or pull individual works directly by Shamela ID with `--books 2970,2176`. All `AuthenticIlm/Shamela4_Full_DB` files and `Maktabati/shamela-bm25` `.zst` parts verify SHA-256 checksums automatically during download.
 
 ---
 
 ## Installation & Quickstart
+
+### Pre-built Binaries & Container Image
+
+Download static binaries (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/ridloabelian/shamela-engine/releases), or pull the multi-arch container image:
+
+```bash
+docker pull ghcr.io/ridloabelian/shamela-engine:v0.2.0
+```
 
 ### Build from Source (Go 1.26+)
 
@@ -61,14 +70,17 @@ Pass `--with-quran` on JSONL packs to ingest all **6,236 Quran verses** (`_meta/
 go build -trimpath -ldflags="-s -w" -o shamela-engine ./cmd/shamela-engine
 ```
 
-### 1. List and Pull a Pack
+### 1. List and Pull a Pack (or Selective Books)
 
 ```bash
 ./shamela-engine pack list
 ./shamela-engine pack pull mini-smoke --out shamela.db --with-quran
+
+# Pull specific books by Shamela book_id (resolved from manifest or HF catalog)
+./shamela-engine pack pull --books 2970,2176 --out shamela.db
 ```
 
-### 2. CLI Search, Page Reading & Citations
+### 2. CLI Search, Page & Quran Reading, Catalog & Citations
 
 ```bash
 # Search with light Arabic stemming + madhhab & Hijri death filters
@@ -78,22 +90,34 @@ go build -trimpath -ldflags="-s -w" -o shamela-engine ./cmd/shamela-engine
 ./shamela-engine search '"الماء الدائم"' --db shamela.db --madhhab hanafi
 ./shamela-engine search '"الصلاة الوضوء"~5' --db shamela.db
 
-# Read page with +/-1 surrounding context pages and TOC breadcrumb
+# Read book page with +/-1 surrounding context pages and TOC breadcrumb
 ./shamela-engine page 4241 3 --db shamela.db --context 1
+
+# Read Quran verses (single verse with context, or ayah range)
+./shamela-engine quran 2:255 --db shamela.db --context 1
+./shamela-engine quran 1:1-7 --db shamela.db
+
+# Browse books, authors, categories, and database health
+./shamela-engine books --db shamela.db --madhhab shafii
+./shamela-engine authors --db shamela.db --death-min 150 --death-max 500
+./shamela-engine categories --db shamela.db
+./shamela-engine health --db shamela.db --json
 
 # Format scholarly citations (arabic | academic | markdown)
 ./shamela-engine cite 4241 3 --db shamela.db --style arabic
 ./shamela-engine cite --uri quran:2:255 --db shamela.db --style academic
 ```
 
-### 3. Start REST API (`:8090`)
+### 3. Start REST API (`:8090`, optionally with CORS & `/mcp`)
 
 ```bash
 ./shamela-engine serve --db shamela.db --listen :8090
+# Unified REST + Streamable HTTP MCP + CORS:
+./shamela-engine serve --db shamela.db --listen :8090 --with-mcp --cors-origin "*"
 ```
 
 Endpoints:
-- `GET /health` — DB mode (`native_fts5` or `bm25_chunks`), size, counts, FTS5 check
+- `GET /health` — DB mode (`native_fts5` or `bm25_chunks`), size, counts, FTS5 check (`503` if degraded)
 - `GET /metrics` — Prometheus counters & latency histograms
 - `GET /openapi.json` — OpenAPI 3.1.0 specification
 - `GET /v1/search?q=...&madhhab=...&death_ah_min=...&death_ah_max=...&include_quran=true`
@@ -101,10 +125,13 @@ Endpoints:
 - `GET /v1/books/{book_id}?toc=true`
 - `GET /v1/books/{book_id}/pages/{page}?vol=1&context=1`
 - `GET /v1/books/{book_id}/pages?vol=1&start=1&end=5`
+- `GET /v1/quran/{surah}/{ayah}?context=1`
+- `GET /v1/quran/{surah}?start=1&end=10`
 - `GET /v1/authors?death_ah_min=150&death_ah_max=500`
 - `GET /v1/categories`
 - `GET /v1/cite/{book_id}/{page}?vol=1&style=arabic`
 - `GET /v1/cite?uri=quran:2:255&style=academic`
+- `POST|GET /mcp` — Streamable HTTP MCP endpoint when started with `--with-mcp`
 
 ---
 
@@ -138,6 +165,8 @@ Registered MCP Tools (all read-only annotated):
 | `search_authors` | Search classical authors and Hijri death years |
 | `get_page` | Read a full page with `prev_pages` / `next_pages` context and TOC trail |
 | `get_pages_range` | Read contiguous page slices (up to 50 pages per call) |
+| `get_quran_verse` | Read a Quran verse (`surah`/`ayah` or `quran:<surah>:<ayah>`) with surrounding ayahs |
+| `get_quran_range` | Read contiguous Quran verses (up to 50 ayahs per call) within a surah |
 | `get_book_meta` | Fetch bibliographic card (`betaka`) and table of contents |
 | `list_categories` | List Shamela categories, madhhab mappings, and book counts |
 | `books_by_period` | Query works by `death_ah_min`/`death_ah_max` or `century_ah` |

@@ -9,7 +9,7 @@ RUN go mod download
 
 COPY . .
 
-ARG VERSION=v0.1.0
+ARG VERSION=v0.2.0
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/shamela-engine ./cmd/shamela-engine
 
 FROM alpine:3.21

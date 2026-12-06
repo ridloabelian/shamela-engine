@@ -1,18 +1,18 @@
 services:
   shamela-init:
     build: .
-    image: ghcr.io/ridloabelian/shamela-engine:v0.1.0
+    image: ghcr.io/ridloabelian/shamela-engine:v0.2.0
     profiles: ["init"]
     volumes:
       - shamela-data:/data
     environment:
       SHAMELA_DB: /data/shamela.db
-    # Override pack name via SHAMELA_PACK (mini-smoke, core-tafsir, kutub-tisah, four-madhahib, full-shamela)
+    # Override pack name via SHAMELA_PACK (mini-smoke, core-tafsir, kutub-tisah, four-madhahib, aqeedah-usul, full-shamela)
     command: ["pack", "pull", "${SHAMELA_PACK:-mini-smoke}", "--out", "/data/shamela.db", "--with-quran"]
 
   shamela-engine:
     build: .
-    image: ghcr.io/ridloabelian/shamela-engine:v0.1.0
+    image: ghcr.io/ridloabelian/shamela-engine:v0.2.0
     restart: unless-stopped
     ports:
       - "8090:8090"
