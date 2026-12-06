@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -61,9 +62,17 @@ func (q *QdrantBackend) SearchVector(ctx context.Context, vec []float32, filter 
 		limit = 150
 	}
 
+	fetchLimit := limit
+	if filter.BookID == 0 && len(filter.AllowedBookIDs) > 256 {
+		fetchLimit = min(limit*4, 1000)
+		if fetchLimit < limit {
+			fetchLimit = limit
+		}
+	}
+
 	reqBody := qdrantSearchReq{
 		Vector:      vec,
-		Limit:       limit,
+		Limit:       fetchLimit,
 		WithPayload: true,
 		Filter:      buildQdrantFilter(filter),
 	}
@@ -140,6 +149,16 @@ func buildQdrantFilter(f VectorFilter) map[string]any {
 		must = append(must, map[string]any{
 			"key":   "book_id",
 			"match": map[string]any{"value": f.BookID},
+		})
+	} else if len(f.AllowedBookIDs) > 0 && len(f.AllowedBookIDs) <= 256 {
+		ids := make([]int, 0, len(f.AllowedBookIDs))
+		for id := range f.AllowedBookIDs {
+			ids = append(ids, id)
+		}
+		sort.Ints(ids)
+		must = append(must, map[string]any{
+			"key":   "book_id",
+			"match": map[string]any{"any": ids},
 		})
 	}
 	if f.DeathAHMin > 0 || f.DeathAHMax > 0 {

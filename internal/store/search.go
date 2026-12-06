@@ -233,6 +233,7 @@ func (s *Store) searchNative(ctx context.Context, req SearchRequest, limit, offs
 			p.vol,
 			p.page_num,
 			snippet(pages_fts, 0, '«', '»', '…', 24),
+			p.text_norm,
 			-bm25(pages_fts, 2.0, 1.0) AS score
 		FROM pages_fts
 		JOIN pages p ON p.id = pages_fts.rowid
@@ -253,12 +254,18 @@ func (s *Store) searchNative(ctx context.Context, req SearchRequest, limit, offs
 	for rows.Next() {
 		var h SearchHit
 		var deathAH int
+		var textNorm string
 		if err := rows.Scan(
 			&h.PointID, &h.BookID, &h.ShamelaID, &h.Title,
 			&h.Author, &h.AuthorID, &deathAH, &h.Category, &h.Madhhab,
-			&h.Vol, &h.Page, &h.Snippet, &h.BM25Score,
+			&h.Vol, &h.Page, &h.Snippet, &textNorm, &h.BM25Score,
 		); err != nil {
 			return SearchResponse{}, err
+		}
+		if !strings.Contains(h.Snippet, "«") {
+			if fb := arabic.BuildStemmedSnippet(textNorm, req.Query, 24); fb != "" {
+				h.Snippet = fb
+			}
 		}
 		if isValidHijriYear(deathAH) {
 			h.DeathAH = deathAH
@@ -272,7 +279,7 @@ func (s *Store) searchNative(ctx context.Context, req SearchRequest, limit, offs
 	}
 
 	if mergeQuran {
-		qHits, err := s.searchQuranNative(ctx, ftsQuery, fetchLimit)
+		qHits, err := s.searchQuranNative(ctx, req.Query, ftsQuery, fetchLimit)
 		if err != nil {
 			return SearchResponse{}, err
 		}
@@ -306,13 +313,14 @@ func (s *Store) searchNative(ctx context.Context, req SearchRequest, limit, offs
 	}, nil
 }
 
-func (s *Store) searchQuranNative(ctx context.Context, ftsQuery string, limit int) ([]SearchHit, error) {
+func (s *Store) searchQuranNative(ctx context.Context, rawQuery, ftsQuery string, limit int) ([]SearchHit, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT
 			q.surah,
 			q.ayah,
 			q.surah_name_ar,
 			snippet(quran_fts, 0, '«', '»', '…', 24),
+			q.text_norm,
 			-bm25(quran_fts, 2.0, 1.0) AS score
 		FROM quran_fts
 		JOIN quran_verses q ON q.id = quran_fts.rowid
@@ -327,9 +335,14 @@ func (s *Store) searchQuranNative(ctx context.Context, ftsQuery string, limit in
 	var hits []SearchHit
 	for rows.Next() {
 		var h SearchHit
-		var surahName string
-		if err := rows.Scan(&h.Surah, &h.Ayah, &surahName, &h.Snippet, &h.BM25Score); err != nil {
+		var surahName, textNorm string
+		if err := rows.Scan(&h.Surah, &h.Ayah, &surahName, &h.Snippet, &textNorm, &h.BM25Score); err != nil {
 			return nil, err
+		}
+		if !strings.Contains(h.Snippet, "«") {
+			if fb := arabic.BuildStemmedSnippet(textNorm, rawQuery, 24); fb != "" {
+				h.Snippet = fb
+			}
 		}
 		h.Kind = "quran"
 		h.Title = fmt.Sprintf("القرآن الكريم - سورة %s", surahName)
@@ -341,6 +354,9 @@ func (s *Store) searchQuranNative(ctx context.Context, ftsQuery string, limit in
 }
 
 func (s *Store) searchBM25Chunks(ctx context.Context, req SearchRequest, limit, offset int, stem bool) (SearchResponse, error) {
+	if req.AuthorID > 0 || req.DeathAHMin > 0 || req.DeathAHMax > 0 {
+		return SearchResponse{}, fmt.Errorf("author_id and death_ah/century_ah filters are not supported in bm25_chunks mode: %w", ErrUnsupportedFilter)
+	}
 	ftsQuery, err := arabic.BuildFTSQuery(req.Query, arabic.QueryOptions{
 		UseStem:    stem,
 		NormColumn: "text_norm",
@@ -529,6 +545,9 @@ func (s *Store) SearchBooks(ctx context.Context, f BookFilter) ([]BookSummary, e
 }
 
 func (s *Store) searchBooksBM25Chunks(ctx context.Context, f BookFilter, limit, offset int) ([]BookSummary, error) {
+	if f.AuthorID > 0 || f.DeathAHMin > 0 || f.DeathAHMax > 0 {
+		return nil, fmt.Errorf("author_id and death_ah/century_ah filters are not supported in bm25_chunks mode: %w", ErrUnsupportedFilter)
+	}
 	var where []string
 	var args []any
 	where = append(where, "CAST(book_id AS INTEGER) > 0")
@@ -579,6 +598,9 @@ func (s *Store) searchBooksBM25Chunks(ctx context.Context, f BookFilter, limit, 
 func (s *Store) SearchAuthors(ctx context.Context, f AuthorFilter) ([]AuthorSummary, error) {
 	limit, offset := normalizeLimitOffset(f.Limit, f.Offset)
 	if s.mode == SchemaBM25Chunks {
+		if f.DeathAHMin > 0 || f.DeathAHMax > 0 {
+			return nil, fmt.Errorf("death_ah filters are not supported in bm25_chunks mode: %w", ErrUnsupportedFilter)
+		}
 		var args []any
 		sqlStr := `SELECT author, COUNT(DISTINCT book_id) FROM chunks WHERE CAST(book_id AS INTEGER) > 0`
 		if q := strings.TrimSpace(f.Query); q != "" {
@@ -703,6 +725,9 @@ func (s *Store) ListCategories(ctx context.Context) ([]CategorySummary, error) {
 // so hybrid dense retrieval can enforce exact metadata filter parity with BM25.
 func (s *Store) MatchingBookSet(ctx context.Context, f BookFilter) (map[int]bool, error) {
 	if s.mode == SchemaBM25Chunks {
+		if f.AuthorID > 0 || f.DeathAHMin > 0 || f.DeathAHMax > 0 {
+			return nil, fmt.Errorf("author_id and death_ah/century_ah filters are not supported in bm25_chunks mode: %w", ErrUnsupportedFilter)
+		}
 		var where []string
 		var args []any
 		where = append(where, "CAST(book_id AS INTEGER) > 0")

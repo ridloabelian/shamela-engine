@@ -137,6 +137,48 @@ func TestBuildFTSQuery(t *testing.T) {
 	})
 }
 
+func TestBuildStemmedSnippet(t *testing.T) {
+	t.Run("highlights stemmed match in normalized text", func(t *testing.T) {
+		text := "باب احكام المياه والوضوء والطهاره للصلاه"
+		got := BuildStemmedSnippet(text, "كالوضوء", 24)
+		if !strings.Contains(got, "«والوضوء»") {
+			t.Fatalf("expected «والوضوء» highlight, got %q", got)
+		}
+	})
+
+	t.Run("centers window and adds ellipses on long text", func(t *testing.T) {
+		var words []string
+		for i := 0; i < 20; i++ {
+			words = append(words, "كلمه")
+		}
+		words = append(words, "الطهاره", "والصلاه")
+		for i := 0; i < 20; i++ {
+			words = append(words, "نص")
+		}
+		got := BuildStemmedSnippet(strings.Join(words, " "), "الطهارات", 10)
+		if !strings.HasPrefix(got, "…") || !strings.HasSuffix(got, "…") {
+			t.Fatalf("expected leading and trailing ellipses, got %q", got)
+		}
+		if !strings.Contains(got, "«الطهاره»") {
+			t.Fatalf("expected highlighted match in window, got %q", got)
+		}
+	})
+
+	t.Run("prefers window with highest multi-term match density", func(t *testing.T) {
+		text := "بدايه الزكاه ثم كلام كثير واحد اثنان ثلاثه اربعه خمسه سته سبعه ثمانيه تسعه عشره الصلاه والزكاه معا نهايه"
+		got := BuildStemmedSnippet(text, "الصلاه الزكاه", 6)
+		if !strings.Contains(got, "«الصلاه»") || !strings.Contains(got, "«والزكاه»") {
+			t.Fatalf("expected dense cluster window, got %q", got)
+		}
+	})
+
+	t.Run("returns empty string when no term matches", func(t *testing.T) {
+		if got := BuildStemmedSnippet("نص عربي في الفقه", "التوحيد", 24); got != "" {
+			t.Fatalf("expected empty fallback, got %q", got)
+		}
+	})
+}
+
 func BenchmarkNormalizeAndStem(b *testing.B) {
 	sample := "بَابُ الطَّهَارَةِ وَالصَّلَاةِ وَالْوُضُوءِ لِلْمُسْلِمِينَ وَالْمُسْلِمَاتِ"
 	for b.Loop() {

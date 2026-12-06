@@ -2,9 +2,13 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/ridloabelian/shamela-engine/internal/store"
 	"github.com/ridloabelian/shamela-engine/internal/testutil"
@@ -287,6 +291,169 @@ func TestBM25ChunksCompatStore(t *testing.T) {
 	}
 	if pg.CanonicalURI != "shamela:1446:2:143" || len(pg.PrevPages) != 1 || len(pg.NextPages) != 1 {
 		t.Fatalf("unexpected chunks page context: %+v", pg)
+	}
+}
+
+func TestHealthCacheInvalidationAndEmptyDBs(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("native health cache invalidates on UpsertBookBatch", func(t *testing.T) {
+		st := testutil.NewNativeTestStore(t)
+		h1, err := st.Health(ctx)
+		if err != nil {
+			t.Fatalf("Health 1: %v", err)
+		}
+		h2, err := st.Health(ctx)
+		if err != nil {
+			t.Fatalf("Health 2: %v", err)
+		}
+		if h1.Books != h2.Books || h1.Pages != h2.Pages || !h2.FTS5Ready {
+			t.Fatalf("cached health mismatch: h1=%+v h2=%+v", h1, h2)
+		}
+
+		err = st.UpsertBookBatch(ctx, store.BookInput{
+			BookID:               999001,
+			TitleAr:              "كتاب تجريبي",
+			CategoryID:           16,
+			CategoryNameAr:       "الفقه الشافعي",
+			MainAuthorID:         888001,
+			MainAuthorNameAr:     "مؤلف تجريبي",
+			MainAuthorDeathHijri: 450,
+		}, nil, []store.PageInput{
+			{PageID: 1, BookID: 999001, Vol: 1, PageNum: 1, SequenceNum: 1, Body: "باب الطهارة والوضوء"},
+		})
+		if err != nil {
+			t.Fatalf("UpsertBookBatch: %v", err)
+		}
+
+		h3, err := st.Health(ctx)
+		if err != nil {
+			t.Fatalf("Health 3: %v", err)
+		}
+		if h3.Books != h1.Books+1 || h3.Pages != h1.Pages+1 {
+			t.Fatalf("health cache did not invalidate after ingest: before=%+v after=%+v", h1, h3)
+		}
+	})
+
+	t.Run("empty native store health", func(t *testing.T) {
+		st, err := store.Open(filepath.Join(t.TempDir(), "empty_native.db"), store.OpenOptions{CreateIfMissing: true})
+		if err != nil {
+			t.Fatalf("Open empty native: %v", err)
+		}
+		defer st.Close()
+
+		h, err := st.Health(ctx)
+		if err != nil {
+			t.Fatalf("Health empty native: %v", err)
+		}
+		if !h.FTS5Ready || h.Status != "ok" || h.Books != 0 || h.Pages != 0 {
+			t.Fatalf("unexpected empty native health: %+v", h)
+		}
+	})
+
+	t.Run("empty bm25_chunks store health", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "empty_chunks.db")
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.Exec(`
+			CREATE VIRTUAL TABLE chunks USING fts5(
+				text_norm,
+				point_id UNINDEXED,
+				book_id UNINDEXED,
+				title UNINDEXED,
+				author UNINDEXED,
+				page UNINDEXED,
+				category_ar UNINDEXED,
+				tokenize = 'unicode61'
+			);`)
+		_ = db.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := store.Open(dbPath, store.OpenOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatalf("Open empty chunks: %v", err)
+		}
+		defer st.Close()
+
+		h, err := st.Health(ctx)
+		if err != nil {
+			t.Fatalf("Health empty chunks: %v", err)
+		}
+		if !h.FTS5Ready || h.Status != "ok" || h.Books != 0 || h.Pages != 0 || h.QuranCount != 0 || h.Categories != 0 {
+			t.Fatalf("unexpected empty chunks health: %+v", h)
+		}
+	})
+}
+
+func TestBM25ChunksUnsupportedFilters(t *testing.T) {
+	st := testutil.NewBM25ChunksTestStore(t)
+	ctx := context.Background()
+
+	if _, err := st.SearchPages(ctx, store.SearchRequest{Query: "الطهارة", DeathAHMin: 150}); !errors.Is(err, store.ErrUnsupportedFilter) {
+		t.Fatalf("SearchPages(death_ah_min) expected ErrUnsupportedFilter, got %v", err)
+	}
+	if _, err := st.SearchPages(ctx, store.SearchRequest{Query: "الطهارة", AuthorID: 1}); !errors.Is(err, store.ErrUnsupportedFilter) {
+		t.Fatalf("SearchPages(author_id) expected ErrUnsupportedFilter, got %v", err)
+	}
+	if _, err := st.SearchBooks(ctx, store.BookFilter{CenturyAH: 4}); !errors.Is(err, store.ErrUnsupportedFilter) {
+		t.Fatalf("SearchBooks(century_ah) expected ErrUnsupportedFilter, got %v", err)
+	}
+	if _, err := st.BooksByPeriod(ctx, 0, 0, 4, 10, 0); !errors.Is(err, store.ErrUnsupportedFilter) {
+		t.Fatalf("BooksByPeriod expected ErrUnsupportedFilter, got %v", err)
+	}
+	if _, err := st.SearchAuthors(ctx, store.AuthorFilter{DeathAHMax: 500}); !errors.Is(err, store.ErrUnsupportedFilter) {
+		t.Fatalf("SearchAuthors(death_ah_max) expected ErrUnsupportedFilter, got %v", err)
+	}
+	if _, err := st.MatchingBookSet(ctx, store.BookFilter{DeathAHMin: 200}); !errors.Is(err, store.ErrUnsupportedFilter) {
+		t.Fatalf("MatchingBookSet(death_ah_min) expected ErrUnsupportedFilter, got %v", err)
+	}
+}
+
+func TestStemmedOnlySnippetFallbackAndHydration(t *testing.T) {
+	ctx := context.Background()
+	st := testutil.NewNativeTestStore(t)
+
+	// "كالوضوء" does not appear verbatim in text_norm, so match comes via text_stemmed ("وضوء").
+	resp, err := st.SearchPages(ctx, store.SearchRequest{Query: "كالوضوء"})
+	if err != nil {
+		t.Fatalf("SearchPages stemmed: %v", err)
+	}
+	if resp.Count == 0 {
+		t.Fatal("expected hits for stemmed query كالوضوء")
+	}
+	for _, h := range resp.Hits {
+		if !strings.Contains(h.Snippet, "«") || !strings.Contains(h.Snippet, "»") {
+			t.Fatalf("expected highlighted snippet fallback for stemmed match, got %q", h.Snippet)
+		}
+	}
+
+	// Hydrate both shamela and quran URIs in native and bm25_chunks modes.
+	uris := []string{"shamela:1446:2:143", "quran:2:255"}
+	hydNative, err := st.HydrateHitsByURI(ctx, uris)
+	if err != nil {
+		t.Fatalf("HydrateHitsByURI native: %v", err)
+	}
+	if h, ok := hydNative["shamela:1446:2:143"]; !ok || h.Snippet == "" || h.Madhhab != "shafii" || h.ShamelaID != 1655 || h.DeathAH != 204 {
+		t.Fatalf("unexpected native shamela hydration: %+v", hydNative["shamela:1446:2:143"])
+	}
+	if h, ok := hydNative["quran:2:255"]; !ok || h.Kind != "quran" || h.Snippet == "" || h.Category != "القرآن الكريم" {
+		t.Fatalf("unexpected native quran hydration: %+v", hydNative["quran:2:255"])
+	}
+
+	chunksStore := testutil.NewBM25ChunksTestStore(t)
+	hydChunks, err := chunksStore.HydrateHitsByURI(ctx, uris)
+	if err != nil {
+		t.Fatalf("HydrateHitsByURI chunks: %v", err)
+	}
+	if h, ok := hydChunks["shamela:1446:2:143"]; !ok || h.Snippet == "" || h.Madhhab != "shafii" || h.PointID == "" {
+		t.Fatalf("unexpected chunks shamela hydration: %+v", hydChunks["shamela:1446:2:143"])
+	}
+	if h, ok := hydChunks["quran:2:255"]; !ok || h.Kind != "quran" || h.Snippet == "" || h.PointID == "" {
+		t.Fatalf("unexpected chunks quran hydration: %+v", hydChunks["quran:2:255"])
 	}
 }
 

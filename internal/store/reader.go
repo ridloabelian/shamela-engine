@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/ridloabelian/shamela-engine/internal/arabic"
 	"github.com/ridloabelian/shamela-engine/internal/canonical"
 )
 
@@ -322,99 +324,98 @@ func (s *Store) getPageBM25Chunks(ctx context.Context, bookID, vol, pageNum, con
 	if vol <= 0 {
 		vol = 1
 	}
-	pageRef := fmt.Sprintf("V%02dP%03d", vol, pageNum)
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT rowid, COALESCE(point_id,''), COALESCE(title,''), COALESCE(author,''), text_norm
-		 FROM chunks WHERE CAST(book_id AS INTEGER) = ? AND page = ? ORDER BY rowid ASC`,
-		bookID, pageRef,
+	targetRef := fmt.Sprintf("V%02dP%03d", vol, pageNum)
+
+	var pageRefs []string
+	var placeholders []string
+	args := []any{bookID}
+	for offset := -contextWindow; offset <= contextWindow; offset++ {
+		pg := pageNum + offset
+		if pg < 1 {
+			continue
+		}
+		ref := fmt.Sprintf("V%02dP%03d", vol, pg)
+		pageRefs = append(pageRefs, ref)
+		placeholders = append(placeholders, "?")
+		args = append(args, ref)
+	}
+
+	querySQL := fmt.Sprintf(
+		`SELECT page, COALESCE(point_id,''), COALESCE(title,''), COALESCE(author,''), text_norm
+		 FROM chunks WHERE CAST(book_id AS INTEGER) = ? AND page IN (%s) ORDER BY rowid ASC`,
+		strings.Join(placeholders, ","),
 	)
+	rows, err := s.db.QueryContext(ctx, querySQL, args...)
 	if err != nil {
 		return PageContextResponse{}, err
 	}
 	defer rows.Close()
 
-	var bodies []string
-	var firstRowID int64
-	var pointID, title, author string
+	type chunkGroup struct {
+		pointID string
+		title   string
+		author  string
+		bodies  []string
+	}
+	grouped := make(map[string]*chunkGroup, len(pageRefs))
 	for rows.Next() {
-		var rid int64
-		var pid, t, a, txt string
-		if err := rows.Scan(&rid, &pid, &t, &a, &txt); err != nil {
+		var pgRef, pid, t, a, txt string
+		if err := rows.Scan(&pgRef, &pid, &t, &a, &txt); err != nil {
 			return PageContextResponse{}, err
 		}
-		if firstRowID == 0 {
-			firstRowID = rid
-			pointID, title, author = pid, t, a
+		g, ok := grouped[pgRef]
+		if !ok {
+			g = &chunkGroup{pointID: pid, title: t, author: a}
+			grouped[pgRef] = g
 		}
-		bodies = append(bodies, txt)
+		g.bodies = append(g.bodies, txt)
 	}
 	if err := rows.Err(); err != nil {
 		return PageContextResponse{}, err
 	}
-	if len(bodies) == 0 {
+
+	targetGrp, ok := grouped[targetRef]
+	if !ok || len(targetGrp.bodies) == 0 {
 		return PageContextResponse{}, fmt.Errorf("book %d vol %d page %d: %w", bookID, vol, pageNum, ErrNotFound)
 	}
 
 	uri := canonical.FormatShamelaURI(bookID, vol, pageNum)
 	target := PageRecord{
 		CanonicalURI: uri,
-		PointID:      pointID,
+		PointID:      targetGrp.pointID,
 		BookID:       bookID,
-		Title:        title,
-		Author:       author,
+		Title:        targetGrp.title,
+		Author:       targetGrp.author,
 		Vol:          vol,
 		Page:         pageNum,
-		Body:         strings.Join(bodies, "\n"),
+		Body:         strings.Join(targetGrp.bodies, "\n"),
 	}
 
 	prevPages := make([]PageRecord, 0)
 	nextPages := make([]PageRecord, 0)
-	if contextWindow > 0 {
-		for offset := -contextWindow; offset <= contextWindow; offset++ {
-			if offset == 0 || pageNum+offset < 1 {
-				continue
-			}
-			adjRef := fmt.Sprintf("V%02dP%03d", vol, pageNum+offset)
-			adjRows, err := s.db.QueryContext(ctx,
-				`SELECT COALESCE(point_id,''), text_norm
-				 FROM chunks WHERE CAST(book_id AS INTEGER) = ? AND page = ?
-				 ORDER BY rowid ASC`,
-				bookID, adjRef,
-			)
-			if err != nil {
-				continue
-			}
-			var adjPID string
-			var adjParts []string
-			for adjRows.Next() {
-				var pid, txt string
-				if err := adjRows.Scan(&pid, &txt); err != nil {
-					continue
-				}
-				if adjPID == "" {
-					adjPID = pid
-				}
-				adjParts = append(adjParts, txt)
-			}
-			_ = adjRows.Close()
-			if len(adjParts) == 0 {
-				continue
-			}
-			rec := PageRecord{
-				CanonicalURI: canonical.FormatShamelaURI(bookID, vol, pageNum+offset),
-				PointID:      adjPID,
-				BookID:       bookID,
-				Title:        title,
-				Author:       author,
-				Vol:          vol,
-				Page:         pageNum + offset,
-				Body:         strings.Join(adjParts, "\n"),
-			}
-			if offset < 0 {
-				prevPages = append(prevPages, rec)
-			} else {
-				nextPages = append(nextPages, rec)
-			}
+	for offset := -contextWindow; offset <= contextWindow; offset++ {
+		if offset == 0 || pageNum+offset < 1 {
+			continue
+		}
+		adjRef := fmt.Sprintf("V%02dP%03d", vol, pageNum+offset)
+		adjGrp, exists := grouped[adjRef]
+		if !exists || len(adjGrp.bodies) == 0 {
+			continue
+		}
+		rec := PageRecord{
+			CanonicalURI: canonical.FormatShamelaURI(bookID, vol, pageNum+offset),
+			PointID:      adjGrp.pointID,
+			BookID:       bookID,
+			Title:        target.Title,
+			Author:       target.Author,
+			Vol:          vol,
+			Page:         pageNum + offset,
+			Body:         strings.Join(adjGrp.bodies, "\n"),
+		}
+		if offset < 0 {
+			prevPages = append(prevPages, rec)
+		} else {
+			nextPages = append(nextPages, rec)
 		}
 	}
 
@@ -732,26 +733,295 @@ func (s *Store) Health(ctx context.Context) (HealthReport, error) {
 		DBPath:     s.path,
 		SchemaMode: s.mode,
 	}
+
+	var sizeBytes int64
+	var modTime time.Time
+	hasStat := false
 	if fi, err := os.Stat(s.path); err == nil {
-		rep.DBSizeMB = float64(fi.Size()) / (1024 * 1024)
+		sizeBytes = fi.Size()
+		modTime = fi.ModTime()
+		hasStat = true
+		rep.DBSizeMB = float64(sizeBytes) / (1024 * 1024)
 	}
 
-	if s.mode == SchemaBM25Chunks {
-		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks`).Scan(&rep.Pages)
-		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT book_id) FROM chunks WHERE CAST(book_id AS INTEGER) > 0`).Scan(&rep.Books)
-		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks WHERE CAST(book_id AS INTEGER) = 0`).Scan(&rep.QuranCount)
-		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT category_ar) FROM chunks WHERE CAST(book_id AS INTEGER) > 0`).Scan(&rep.Categories)
-		var probe int
-		rep.FTS5Ready = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks WHERE text_norm MATCH '"ا"' LIMIT 1`).Scan(&probe) == nil
-		return rep, nil
+	if err := s.populateHealthCounts(ctx, &rep, hasStat, sizeBytes, modTime); err != nil {
+		return HealthReport{}, err
 	}
 
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM books`).Scan(&rep.Books)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pages`).Scan(&rep.Pages)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM authors`).Scan(&rep.Authors)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM categories`).Scan(&rep.Categories)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM quran_verses`).Scan(&rep.QuranCount)
 	var probe int
-	rep.FTS5Ready = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pages_fts WHERE pages_fts MATCH '"ا"' LIMIT 1`).Scan(&probe) == nil
+	var probeErr error
+	if s.mode == SchemaBM25Chunks {
+		probeErr = s.db.QueryRowContext(ctx, `SELECT 1 FROM chunks WHERE text_norm MATCH '"ا"' LIMIT 1`).Scan(&probe)
+	} else {
+		probeErr = s.db.QueryRowContext(ctx, `SELECT 1 FROM pages_fts WHERE pages_fts MATCH '"ا"' LIMIT 1`).Scan(&probe)
+	}
+	if probeErr == nil || errors.Is(probeErr, sql.ErrNoRows) {
+		rep.FTS5Ready = true
+	} else {
+		rep.FTS5Ready = false
+		rep.Status = "degraded"
+	}
+
 	return rep, nil
+}
+
+func (s *Store) populateHealthCounts(ctx context.Context, rep *HealthReport, hasStat bool, sizeBytes int64, modTime time.Time) error {
+	s.healthMu.Lock()
+	defer s.healthMu.Unlock()
+
+	if hasStat && s.healthCache.valid && s.healthCache.sizeBytes == sizeBytes && s.healthCache.modTime.Equal(modTime) {
+		rep.Books = s.healthCache.books
+		rep.Pages = s.healthCache.pages
+		rep.Authors = s.healthCache.authors
+		rep.Categories = s.healthCache.categories
+		rep.QuranCount = s.healthCache.quranCount
+		return nil
+	}
+
+	var books, pages, authors, categories, quranCount int
+	if s.mode == SchemaBM25Chunks {
+		err := s.db.QueryRowContext(ctx, `
+			SELECT
+				COUNT(*),
+				COUNT(DISTINCT CASE WHEN CAST(book_id AS INTEGER) > 0 THEN CAST(book_id AS INTEGER) END),
+				COALESCE(SUM(CASE WHEN CAST(book_id AS INTEGER) = 0 THEN 1 ELSE 0 END), 0),
+				COUNT(DISTINCT CASE WHEN CAST(book_id AS INTEGER) > 0 THEN COALESCE(category_ar, '') END)
+			FROM chunks`).Scan(&pages, &books, &quranCount, &categories)
+		if err != nil {
+			return fmt.Errorf("health count chunks: %w", err)
+		}
+	} else {
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM books`).Scan(&books); err != nil {
+			return fmt.Errorf("health count books: %w", err)
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pages`).Scan(&pages); err != nil {
+			return fmt.Errorf("health count pages: %w", err)
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM authors`).Scan(&authors); err != nil {
+			return fmt.Errorf("health count authors: %w", err)
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM categories`).Scan(&categories); err != nil {
+			return fmt.Errorf("health count categories: %w", err)
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM quran_verses`).Scan(&quranCount); err != nil {
+			return fmt.Errorf("health count quran_verses: %w", err)
+		}
+	}
+
+	rep.Books = books
+	rep.Pages = pages
+	rep.Authors = authors
+	rep.Categories = categories
+	rep.QuranCount = quranCount
+
+	if hasStat {
+		s.healthCache = healthCountsCache{
+			valid:      true,
+			sizeBytes:  sizeBytes,
+			modTime:    modTime,
+			books:      books,
+			pages:      pages,
+			authors:    authors,
+			categories: categories,
+			quranCount: quranCount,
+		}
+	}
+	return nil
+}
+
+// HydrateHitsByURI fetches canonical metadata and excerpts from SQLite for a list
+// of shamela:<book_id>:<vol>:<page> or quran:<surah>:<ayah> URIs (used to enrich
+// dense-only vector search hits).
+func (s *Store) HydrateHitsByURI(ctx context.Context, uris []string) (map[string]SearchHit, error) {
+	out := make(map[string]SearchHit, len(uris))
+	if len(uris) == 0 {
+		return out, nil
+	}
+
+	seen := make(map[string]bool, len(uris))
+	for _, rawURI := range uris {
+		u := strings.TrimSpace(rawURI)
+		if u == "" || seen[u] {
+			continue
+		}
+		seen[u] = true
+
+		ref, err := canonical.ParseURI(u)
+		if err != nil {
+			continue
+		}
+
+		switch ref.Kind {
+		case canonical.KindShamela:
+			hit, ok, err := s.hydrateShamelaURI(ctx, ref)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				out[u] = hit
+			}
+		case canonical.KindQuran:
+			hit, ok, err := s.hydrateQuranURI(ctx, ref)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				out[u] = hit
+			}
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) hydrateShamelaURI(ctx context.Context, ref canonical.Ref) (SearchHit, bool, error) {
+	if s.mode == SchemaBM25Chunks {
+		pageRef := fmt.Sprintf("V%02dP%03d", ref.Vol, ref.Page)
+		var h SearchHit
+		var textNorm string
+		err := s.db.QueryRowContext(ctx, `
+			SELECT COALESCE(point_id, ''), CAST(book_id AS INTEGER), COALESCE(title, ''), COALESCE(author, ''), COALESCE(category_ar, ''), text_norm
+			FROM chunks
+			WHERE CAST(book_id AS INTEGER) = ? AND page = ?
+			ORDER BY rowid ASC LIMIT 1`,
+			ref.BookID, pageRef,
+		).Scan(&h.PointID, &h.BookID, &h.Title, &h.Author, &h.Category, &textNorm)
+		if errors.Is(err, sql.ErrNoRows) {
+			return SearchHit{}, false, nil
+		}
+		if err != nil {
+			return SearchHit{}, false, err
+		}
+		h.Kind = "book"
+		h.Vol = ref.Vol
+		h.Page = ref.Page
+		h.Madhhab = InferMadhhabFromCategory(0, h.Category)
+		h.CanonicalURI = canonical.FormatShamelaURI(h.BookID, h.Vol, h.Page)
+		h.Snippet = truncateExcerpt(textNorm, 240)
+		return h, true, nil
+	}
+
+	actualBookID, err := s.ResolveBookID(ctx, ref.BookID)
+	if err != nil {
+		return SearchHit{}, false, err
+	}
+
+	var h SearchHit
+	var deathAH int
+	var body string
+	err = s.db.QueryRowContext(ctx, `
+		SELECT
+			COALESCE(p.point_id, ''),
+			p.book_id,
+			COALESCE(b.shamela_id, 0),
+			b.title_ar,
+			COALESCE(b.main_author_name_ar, ''),
+			COALESCE(b.main_author_id, 0),
+			COALESCE(b.main_author_death_hijri, 0),
+			COALESCE(b.category_name_ar, ''),
+			COALESCE(b.madhhab, ''),
+			p.vol,
+			p.page_num,
+			p.body
+		FROM pages p
+		JOIN books b ON b.book_id = p.book_id
+		WHERE p.book_id = ? AND p.vol = ? AND p.page_num = ?
+		ORDER BY p.sequence_num ASC LIMIT 1`,
+		actualBookID, ref.Vol, ref.Page,
+	).Scan(
+		&h.PointID, &h.BookID, &h.ShamelaID, &h.Title,
+		&h.Author, &h.AuthorID, &deathAH, &h.Category, &h.Madhhab,
+		&h.Vol, &h.Page, &body,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SearchHit{}, false, nil
+	}
+	if err != nil {
+		return SearchHit{}, false, err
+	}
+	if isValidHijriYear(deathAH) {
+		h.DeathAH = deathAH
+	}
+	h.Kind = "book"
+	h.CanonicalURI = canonical.FormatShamelaURI(h.BookID, h.Vol, h.Page)
+	h.Snippet = truncateExcerpt(body, 240)
+	return h, true, nil
+}
+
+func (s *Store) hydrateQuranURI(ctx context.Context, ref canonical.Ref) (SearchHit, bool, error) {
+	if s.mode == SchemaBM25Chunks {
+		pageRef := fmt.Sprintf("%d:%d", ref.Surah, ref.Ayah)
+		var pointID, surahName, textNorm string
+		err := s.db.QueryRowContext(ctx, `
+			SELECT COALESCE(point_id, ''), COALESCE(title, ''), text_norm
+			FROM chunks
+			WHERE CAST(book_id AS INTEGER) = 0 AND page = ?
+			ORDER BY rowid ASC LIMIT 1`,
+			pageRef,
+		).Scan(&pointID, &surahName, &textNorm)
+		if errors.Is(err, sql.ErrNoRows) {
+			return SearchHit{}, false, nil
+		}
+		if err != nil {
+			return SearchHit{}, false, err
+		}
+		if surahName == "" {
+			if name, _, ok := canonical.SurahInfo(ref.Surah); ok {
+				surahName = name
+			}
+		}
+		return SearchHit{
+			CanonicalURI: canonical.FormatQuranURI(ref.Surah, ref.Ayah),
+			Kind:         "quran",
+			PointID:      pointID,
+			Title:        fmt.Sprintf("القرآن الكريم - سورة %s", surahName),
+			Category:     "القرآن الكريم",
+			Surah:        ref.Surah,
+			Ayah:         ref.Ayah,
+			Snippet:      truncateExcerpt(textNorm, 240),
+		}, true, nil
+	}
+
+	var surah, ayah int
+	var surahName, body string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT surah, ayah, surah_name_ar, body
+		FROM quran_verses
+		WHERE surah = ? AND ayah = ?
+		LIMIT 1`,
+		ref.Surah, ref.Ayah,
+	).Scan(&surah, &ayah, &surahName, &body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SearchHit{}, false, nil
+	}
+	if err != nil {
+		return SearchHit{}, false, err
+	}
+	return SearchHit{
+		CanonicalURI: canonical.FormatQuranURI(surah, ayah),
+		Kind:         "quran",
+		Title:        fmt.Sprintf("القرآن الكريم - سورة %s", surahName),
+		Category:     "القرآن الكريم",
+		Surah:        surah,
+		Ayah:         ayah,
+		Snippet:      truncateExcerpt(body, 240),
+	}, true, nil
+}
+
+func truncateExcerpt(text string, maxRunes int) string {
+	cleaned := strings.Join(strings.Fields(arabic.StripHTML(text)), " ")
+	if cleaned == "" || maxRunes <= 0 {
+		return cleaned
+	}
+	runes := []rune(cleaned)
+	if len(runes) <= maxRunes {
+		return cleaned
+	}
+	cut := maxRunes
+	for i := maxRunes; i > maxRunes/2; i-- {
+		if runes[i] == ' ' {
+			cut = i
+			break
+		}
+	}
+	return strings.TrimRight(string(runes[:cut]), " ") + "…"
 }

@@ -2,11 +2,17 @@ package hybrid_test
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/ridloabelian/shamela-engine/internal/hybrid"
@@ -263,6 +269,137 @@ func TestQdrantBackendHTTP(t *testing.T) {
 	}
 }
 
+func TestHybridDenseHydrationAndFilterPushdown(t *testing.T) {
+	ctx := context.Background()
+	st := testutil.NewNativeTestStore(t)
+
+	// Write a vector index where 1446:2:143 is dense-only (missing snippet/category/madhhab/shamela_id).
+	svecPath := filepath.Join(t.TempDir(), "hydrate.svec")
+	err := hybrid.WriteSVEC(svecPath, 4, []hybrid.SVECRecord{
+		{
+			PointID:      "pid-umm-143",
+			CanonicalURI: "shamela:1446:2:143",
+			BookID:       1446,
+			Vol:          2,
+			Page:         143,
+			DeathAH:      204,
+			Vector:       []float32{0.99, 0.1, 0, 0},
+		},
+		{
+			PointID:      "pid-quduri-11",
+			CanonicalURI: "shamela:8220:1:11",
+			BookID:       8220,
+			Vol:          1,
+			Page:         11,
+			DeathAH:      428,
+			Vector:       []float32{0.80, 0.1, 0, 0},
+		},
+	})
+	if err != nil {
+		t.Fatalf("WriteSVEC: %v", err)
+	}
+	backend, err := hybrid.OpenLocalInt8(svecPath)
+	if err != nil {
+		t.Fatalf("OpenLocalInt8: %v", err)
+	}
+
+	// Verify AllowedBookIDs pushdown on LocalInt8Backend.
+	pushedHits, err := backend.SearchVector(ctx, []float32{1, 0, 0, 0}, hybrid.VectorFilter{
+		AllowedBookIDs: map[int]bool{1446: true},
+	}, 10)
+	if err != nil {
+		t.Fatalf("SearchVector AllowedBookIDs: %v", err)
+	}
+	if len(pushedHits) != 1 || pushedHits[0].BookID != 1446 {
+		t.Fatalf("expected only book 1446 from AllowedBookIDs pushdown, got %+v", pushedHits)
+	}
+
+	// Search for "الماء الدائم" which only matches 8220 in BM25, so 1446:2:143 comes strictly from dense retrieval.
+	embSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([][]float32{{0.99, 0.1, 0, 0}})
+	}))
+	defer embSrv.Close()
+
+	searcher := &hybrid.Searcher{
+		Store:    st,
+		Backend:  backend,
+		Embedder: hybrid.NewHTTPEmbedder(embSrv.URL+"/embed", "intfloat/multilingual-e5-base", "", true),
+		Config:   hybrid.Config{Enabled: true, RRFK: 60, CandidateLimit: 50},
+	}
+
+	resp, err := searcher.Search(ctx, store.SearchRequest{Query: `"الماء الدائم"`, Limit: 10})
+	if err != nil {
+		t.Fatalf("Searcher.Search: %v", err)
+	}
+	var denseOnly *hybrid.FusedHit
+	for i := range resp.Hits {
+		if resp.Hits[i].CanonicalURI == "shamela:1446:2:143" {
+			denseOnly = &resp.Hits[i]
+			break
+		}
+	}
+	if denseOnly == nil {
+		t.Fatalf("expected dense-only hit shamela:1446:2:143 in %+v", resp.Hits)
+	}
+	if denseOnly.BM25Rank != 0 || denseOnly.DenseRank == 0 {
+		t.Fatalf("expected dense-only rank metadata, got %+v", denseOnly)
+	}
+	if denseOnly.Snippet == "" || denseOnly.Title == "" || denseOnly.Category == "" || denseOnly.Madhhab != "shafii" || denseOnly.ShamelaID != 1655 || denseOnly.AuthorID == 0 {
+		t.Fatalf("dense-only hit not fully hydrated: %+v", denseOnly)
+	}
+}
+
+func TestQdrantAllowedBookIDsPushdown(t *testing.T) {
+	var gotPayload map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &gotPayload)
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "result": []any{}})
+	}))
+	defer srv.Close()
+
+	qb := hybrid.NewQdrantBackend(srv.URL, "shamela", "")
+	_, err := qb.SearchVector(context.Background(), []float32{0.5, 0.5}, hybrid.VectorFilter{
+		AllowedBookIDs: map[int]bool{8220: true, 1446: true},
+	}, 10)
+	if err != nil {
+		t.Fatalf("Qdrant SearchVector: %v", err)
+	}
+	filterObj, _ := gotPayload["filter"].(map[string]any)
+	mustList, _ := filterObj["must"].([]any)
+	if len(mustList) != 1 {
+		t.Fatalf("expected 1 must filter, got %+v", gotPayload)
+	}
+	cond := mustList[0].(map[string]any)
+	if cond["key"] != "book_id" {
+		t.Fatalf("unexpected filter key: %+v", cond)
+	}
+	matchObj := cond["match"].(map[string]any)
+	anyRaw := matchObj["any"].([]any)
+	gotIDs := []int{int(anyRaw[0].(float64)), int(anyRaw[1].(float64))}
+	if !reflect.DeepEqual(gotIDs, []int{1446, 8220}) {
+		t.Fatalf("expected sorted [1446, 8220], got %+v", gotIDs)
+	}
+}
+
+func TestOpenLocalInt8RejectsCorruptCount(t *testing.T) {
+	corruptPath := filepath.Join(t.TempDir(), "corrupt.svec")
+	f, err := os.Create(corruptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("SVEC")
+	_ = binary.Write(f, binary.LittleEndian, uint32(1))
+	_ = binary.Write(f, binary.LittleEndian, uint32(768))
+	_ = binary.Write(f, binary.LittleEndian, uint64(10_000_000))
+	_ = f.Close()
+
+	_, err = hybrid.OpenLocalInt8(corruptPath)
+	if err == nil || !strings.Contains(err.Error(), "invalid svec record count") {
+		t.Fatalf("expected invalid svec record count error, got %v", err)
+	}
+}
+
 func BenchmarkFuseRRF(b *testing.B) {
 	bm25 := make([]hybrid.RankedDoc, 150)
 	dense := make([]hybrid.RankedDoc, 150)
@@ -273,5 +410,45 @@ func BenchmarkFuseRRF(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		_ = hybrid.FuseRRF(bm25, dense, 60, 20)
+	}
+}
+
+func BenchmarkLocalInt8Search(b *testing.B) {
+	const numVecs = 2000
+	const dim = 768
+	recs := make([]hybrid.SVECRecord, numVecs)
+	for i := range numVecs {
+		vec := make([]float32, dim)
+		for j := range dim {
+			vec[j] = float32(((i*31 + j*17) % 100) - 50)
+		}
+		recs[i] = hybrid.SVECRecord{
+			PointID:      "pid-" + strconv.Itoa(i),
+			CanonicalURI: "shamela:1446:1:" + strconv.Itoa(i+1),
+			BookID:       1446,
+			Vol:          1,
+			Page:         int32(i + 1),
+			DeathAH:      204,
+			Vector:       vec,
+		}
+	}
+	svecPath := filepath.Join(b.TempDir(), "bench.svec")
+	if err := hybrid.WriteSVEC(svecPath, dim, recs); err != nil {
+		b.Fatal(err)
+	}
+	backend, err := hybrid.OpenLocalInt8(svecPath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	q := make([]float32, dim)
+	for j := range dim {
+		q[j] = float32((j % 19) - 9)
+	}
+	ctx := context.Background()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := backend.SearchVector(ctx, q, hybrid.VectorFilter{}, 20); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

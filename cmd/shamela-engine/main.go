@@ -209,6 +209,7 @@ func runPack(ctx context.Context, args []string, stdout, stderr io.Writer) error
 			WithQuran:    withQuran,
 			Resume:       resume,
 			CacheDir:     cacheDir,
+			UserAgent:    "shamela-engine/" + version,
 			Progress:     prog,
 		})
 		if err != nil {
@@ -434,7 +435,7 @@ func runMCP(ctx context.Context, args []string, _ io.Writer, stderr io.Writer) e
 	case "http", "streamable-http":
 		h := mcpserver.NewHTTPHandler(srv, endpoint)
 		slogger.Info("starting shamela-engine mcp", "transport", "http", "listen", listenAddr, "endpoint", endpoint)
-		return serveHTTPGracefully(ctx, listenAddr, h)
+		return serveHTTPGracefully(ctx, listenAddr, h, 0)
 	default:
 		return fmt.Errorf("unsupported mcp transport %q (expected stdio or http)", transport)
 	}
@@ -470,15 +471,15 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 		Version:  version,
 	})
 	slogger.Info("starting shamela-engine REST API", "listen", listenAddr, "schema_mode", st.Mode(), "hybrid", hf.enabled, "version", version)
-	return serveHTTPGracefully(ctx, listenAddr, handler)
+	return serveHTTPGracefully(ctx, listenAddr, handler, 30*time.Second)
 }
 
-func serveHTTPGracefully(ctx context.Context, addr string, handler http.Handler) error {
+func serveHTTPGracefully(ctx context.Context, addr string, handler http.Handler, writeTimeout time.Duration) error {
 	httpSrv := &http.Server{
 		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		WriteTimeout:      30 * time.Second,
+		WriteTimeout:      writeTimeout,
 		IdleTimeout:       60 * time.Second,
 	}
 	errCh := make(chan error, 1)

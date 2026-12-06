@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -26,6 +28,21 @@ const (
 // ErrNotFound is returned when a requested book, page, or verse does not exist.
 var ErrNotFound = errors.New("not found")
 
+// ErrUnsupportedFilter is returned when a query uses metadata filters
+// (e.g., author_id or death_ah) unavailable in the bm25_chunks schema.
+var ErrUnsupportedFilter = errors.New("unsupported filter for schema mode")
+
+type healthCountsCache struct {
+	valid      bool
+	sizeBytes  int64
+	modTime    time.Time
+	books      int
+	pages      int
+	authors    int
+	categories int
+	quranCount int
+}
+
 // OpenOptions configures how a shamela-engine SQLite database is opened.
 type OpenOptions struct {
 	ReadOnly        bool
@@ -34,10 +51,12 @@ type OpenOptions struct {
 
 // Store wraps a pure-Go SQLite FTS5 database connection.
 type Store struct {
-	db       *sql.DB
-	path     string
-	mode     SchemaMode
-	readOnly bool
+	db          *sql.DB
+	path        string
+	mode        SchemaMode
+	readOnly    bool
+	healthMu    sync.Mutex
+	healthCache healthCountsCache
 }
 
 const nativeSchemaSQL = `
@@ -273,6 +292,12 @@ func (s *Store) Mode() SchemaMode {
 // Path returns the resolved SQLite database file path.
 func (s *Store) Path() string {
 	return s.path
+}
+
+func (s *Store) invalidateHealthCache() {
+	s.healthMu.Lock()
+	s.healthCache.valid = false
+	s.healthMu.Unlock()
 }
 
 // DeterministicPointID computes the deterministic UUID string matching

@@ -77,23 +77,49 @@ func (s *Store) HasBook(ctx context.Context, bookID int) (bool, error) {
 	return cnt > 0, err
 }
 
+// QuranVerseCount returns the number of ingested Quran verses in the store.
+func (s *Store) QuranVerseCount(ctx context.Context) (int, error) {
+	var cnt int
+	if s.mode != SchemaNative {
+		err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks WHERE CAST(book_id AS INTEGER) = 0`).Scan(&cnt)
+		return cnt, err
+	}
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM quran_verses`).Scan(&cnt)
+	return cnt, err
+}
+
 // UpsertBookBatch atomically writes a book's metadata, authors, TOC, and pages
 // (updating FTS5 indexes) inside a single SQLite transaction. Re-ingesting a
 // book replaces its previous pages/TOC cleanly.
 func (s *Store) UpsertBookBatch(ctx context.Context, book BookInput, tocs []TOCInput, pages []PageInput) error {
+	_, err := s.UpsertBookStream(ctx, book, tocs, func(emit func(PageInput) error) error {
+		for _, p := range pages {
+			if err := emit(p); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return err
+}
+
+// UpsertBookStream atomically ingests a book's metadata, authors, TOC, and streamed
+// pages inside a single SQLite transaction. Any error returned by streamFn rolls
+// back the transaction so partial books are never committed.
+func (s *Store) UpsertBookStream(ctx context.Context, book BookInput, tocs []TOCInput, streamFn func(emit func(PageInput) error) error) (int, error) {
 	if s.readOnly {
-		return fmt.Errorf("cannot ingest into read-only database")
+		return 0, fmt.Errorf("cannot ingest into read-only database")
 	}
 	if s.mode != SchemaNative {
-		return fmt.Errorf("UpsertBookBatch requires native schema, got %s", s.mode)
+		return 0, fmt.Errorf("UpsertBookStream requires native schema, got %s", s.mode)
 	}
 	if book.BookID <= 0 {
-		return fmt.Errorf("invalid book_id %d", book.BookID)
+		return 0, fmt.Errorf("invalid book_id %d", book.BookID)
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin tx: %w", err)
+		return 0, fmt.Errorf("begin tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -105,11 +131,6 @@ func (s *Store) UpsertBookBatch(ctx context.Context, book BookInput, tocs []TOCI
 	if volCount <= 0 {
 		volCount = 1
 	}
-	for _, p := range pages {
-		if p.Vol > volCount {
-			volCount = p.Vol
-		}
-	}
 
 	if book.CategoryID > 0 {
 		slug := strings.ReplaceAll(strings.TrimSpace(book.CategoryNameAr), " ", "-")
@@ -118,7 +139,7 @@ func (s *Store) UpsertBookBatch(ctx context.Context, book BookInput, tocs []TOCI
 			 ON CONFLICT(category_id) DO UPDATE SET name_ar=excluded.name_ar, slug=excluded.slug`,
 			book.CategoryID, book.CategoryNameAr, slug,
 		); err != nil {
-			return fmt.Errorf("upsert category: %w", err)
+			return 0, fmt.Errorf("upsert category: %w", err)
 		}
 	}
 
@@ -128,7 +149,7 @@ func (s *Store) UpsertBookBatch(ctx context.Context, book BookInput, tocs []TOCI
 			 ON CONFLICT(author_id) DO UPDATE SET name_ar=excluded.name_ar, name_norm=excluded.name_norm, death_hijri=excluded.death_hijri`,
 			book.MainAuthorID, book.MainAuthorNameAr, arabic.Normalize(book.MainAuthorNameAr), book.MainAuthorDeathHijri, nil,
 		); err != nil {
-			return fmt.Errorf("upsert main author: %w", err)
+			return 0, fmt.Errorf("upsert main author: %w", err)
 		}
 	}
 	for _, a := range book.Authors {
@@ -140,7 +161,7 @@ func (s *Store) UpsertBookBatch(ctx context.Context, book BookInput, tocs []TOCI
 			 ON CONFLICT(author_id) DO UPDATE SET name_ar=excluded.name_ar, name_norm=excluded.name_norm, death_hijri=excluded.death_hijri, death_hijri_text=COALESCE(excluded.death_hijri_text, authors.death_hijri_text)`,
 			a.AuthorID, a.NameAr, arabic.Normalize(a.NameAr), a.DeathHijri, nullIfEmpty(a.DeathHijriText),
 		); err != nil {
-			return fmt.Errorf("upsert author %d: %w", a.AuthorID, err)
+			return 0, fmt.Errorf("upsert author %d: %w", a.AuthorID, err)
 		}
 	}
 
@@ -163,9 +184,9 @@ func (s *Store) UpsertBookBatch(ctx context.Context, book BookInput, tocs []TOCI
 		book.BookID, book.ShamelaID, book.TitleAr, arabic.Normalize(book.TitleAr),
 		book.CategoryID, book.CategoryNameAr, madhhab,
 		book.MainAuthorID, book.MainAuthorNameAr, book.MainAuthorDeathHijri,
-		book.BetakaText, len(pages), volCount,
+		book.BetakaText, 0, volCount,
 	); err != nil {
-		return fmt.Errorf("upsert book %d: %w", book.BookID, err)
+		return 0, fmt.Errorf("upsert book %d: %w", book.BookID, err)
 	}
 
 	// Remove old FTS5 entries before deleting old page rows (required for external-content FTS5).
@@ -174,20 +195,20 @@ func (s *Store) UpsertBookBatch(ctx context.Context, book BookInput, tocs []TOCI
 		 SELECT 'delete', id, text_norm, text_stemmed FROM pages WHERE book_id = ?`,
 		book.BookID,
 	); err != nil {
-		return fmt.Errorf("delete old pages_fts entries: %w", err)
+		return 0, fmt.Errorf("delete old pages_fts entries: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM pages WHERE book_id = ?`, book.BookID); err != nil {
-		return fmt.Errorf("delete old pages: %w", err)
+		return 0, fmt.Errorf("delete old pages: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM toc WHERE book_id = ?`, book.BookID); err != nil {
-		return fmt.Errorf("delete old toc: %w", err)
+		return 0, fmt.Errorf("delete old toc: %w", err)
 	}
 
 	stmtTOC, err := tx.PrepareContext(ctx,
 		`INSERT OR REPLACE INTO toc(title_id, book_id, page_id, parent_id, shamela_title_id, title_text) VALUES (?, ?, ?, ?, ?, ?)`,
 	)
 	if err != nil {
-		return fmt.Errorf("prepare toc insert: %w", err)
+		return 0, fmt.Errorf("prepare toc insert: %w", err)
 	}
 	defer stmtTOC.Close()
 
@@ -197,7 +218,7 @@ func (s *Store) UpsertBookBatch(ctx context.Context, book BookInput, tocs []TOCI
 			parent = *t.ParentID
 		}
 		if _, err := stmtTOC.ExecContext(ctx, t.TitleID, book.BookID, t.PageID, parent, t.ShamelaTitleID, t.TitleText); err != nil {
-			return fmt.Errorf("insert toc %d: %w", t.TitleID, err)
+			return 0, fmt.Errorf("insert toc %d: %w", t.TitleID, err)
 		}
 	}
 
@@ -206,7 +227,7 @@ func (s *Store) UpsertBookBatch(ctx context.Context, book BookInput, tocs []TOCI
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	)
 	if err != nil {
-		return fmt.Errorf("prepare page insert: %w", err)
+		return 0, fmt.Errorf("prepare page insert: %w", err)
 	}
 	defer stmtPage.Close()
 
@@ -214,14 +235,18 @@ func (s *Store) UpsertBookBatch(ctx context.Context, book BookInput, tocs []TOCI
 		`INSERT INTO pages_fts(rowid, text_norm, text_stemmed) VALUES (?, ?, ?)`,
 	)
 	if err != nil {
-		return fmt.Errorf("prepare pages_fts insert: %w", err)
+		return 0, fmt.Errorf("prepare pages_fts insert: %w", err)
 	}
 	defer stmtFTS.Close()
 
-	for idx, p := range pages {
+	pagesLoaded := 0
+	emit := func(p PageInput) error {
 		vol := p.Vol
 		if vol <= 0 {
 			vol = 1
+		}
+		if vol > volCount {
+			volCount = vol
 		}
 		pageNum := p.PageNum
 		if pageNum <= 0 {
@@ -229,7 +254,7 @@ func (s *Store) UpsertBookBatch(ctx context.Context, book BookInput, tocs []TOCI
 		}
 		seq := p.SequenceNum
 		if seq <= 0 {
-			seq = idx + 1
+			seq = pagesLoaded + 1
 		}
 		combined := p.Body
 		if p.Footnotes != "" {
@@ -251,12 +276,25 @@ func (s *Store) UpsertBookBatch(ctx context.Context, book BookInput, tocs []TOCI
 		if _, err := stmtFTS.ExecContext(ctx, rowID, norm, stemmed); err != nil {
 			return fmt.Errorf("insert pages_fts rowid=%d: %w", rowID, err)
 		}
+		pagesLoaded++
+		return nil
+	}
+
+	if streamFn != nil {
+		if err := streamFn(emit); err != nil {
+			return 0, err
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE books SET page_count = ?, volume_count = ? WHERE book_id = ?`, pagesLoaded, volCount, book.BookID); err != nil {
+		return 0, fmt.Errorf("update book counts %d: %w", book.BookID, err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit book %d: %w", book.BookID, err)
+		return 0, fmt.Errorf("commit book %d: %w", book.BookID, err)
 	}
-	return nil
+	s.invalidateHealthCache()
+	return pagesLoaded, nil
 }
 
 // UpsertQuranVerses atomically inserts or updates Quran verses and their FTS5 index.
@@ -334,7 +372,11 @@ func (s *Store) UpsertQuranVerses(ctx context.Context, verses []QuranVerseInput)
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateHealthCache()
+	return nil
 }
 
 func nullIfEmpty(s string) sql.NullString {

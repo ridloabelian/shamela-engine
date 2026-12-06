@@ -153,19 +153,105 @@ func TestPullShamela4JSONLAndResume(t *testing.T) {
 		t.Fatalf("search pulled DB err=%v count=%d", err, sr.Count)
 	}
 
-	// Verify Resume skips already-ingested books without re-fetching book files.
+	// Verify Resume skips both already-ingested books and existing Quran verses without HTTP calls.
 	prevReqs := requestCount
 	res2, err := pack.Pull(context.Background(), pack.PullOptions{
 		PackName:     "mini-smoke",
 		OutDBPath:    outDB,
 		ManifestPath: manifestPath,
+		WithQuran:    true,
 		Resume:       true,
 	})
 	if err != nil {
 		t.Fatalf("Pull resume: %v", err)
 	}
-	if res2.BooksSkipped != 1 || requestCount != prevReqs {
+	if res2.BooksSkipped != 1 || !res2.QuranSkipped || res2.QuranLoaded != 0 || requestCount != prevReqs {
 		t.Fatalf("expected resume skip without HTTP calls: res2=%+v reqs=%d->%d", res2, prevReqs, requestCount)
+	}
+}
+
+func TestPullStreamingPagesChecksumRollback(t *testing.T) {
+	fix := testutil.LoadFixture(t)
+	book := fix.Books[2]
+
+	metaBytes, _ := json.Marshal(book.Metadata)
+	var pagesBuf bytes.Buffer
+	for _, pg := range book.Pages {
+		line, _ := json.Marshal(pg)
+		pagesBuf.Write(line)
+		pagesBuf.WriteByte('\n')
+	}
+	mfBytes, _ := json.Marshal(map[string]any{
+		"book_id": book.Metadata.BookID,
+		"files": []map[string]any{
+			{"path": "book_metadata.json", "sha256": shaHex(metaBytes)},
+			{"path": "pages.jsonl", "sha256": strings.Repeat("0", 64)},
+		},
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/manifest.json"):
+			_, _ = w.Write(mfBytes)
+		case strings.HasSuffix(r.URL.Path, "/book_metadata.json"):
+			_, _ = w.Write(metaBytes)
+		case strings.HasSuffix(r.URL.Path, "/pages.jsonl"):
+			_, _ = w.Write(pagesBuf.Bytes())
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	manifestPath := filepath.Join(t.TempDir(), "manifest.json")
+	mRaw, _ := json.Marshal(map[string]any{
+		"version": "0.1.0",
+		"datasets": map[string]any{
+			"shamela4": map[string]any{
+				"repo":         "test/shamela4",
+				"resolve_base": srv.URL,
+			},
+		},
+		"packs": []map[string]any{
+			{
+				"name":        "mini-smoke",
+				"source_type": "hf_shamela4_jsonl",
+				"books": []map[string]any{
+					{
+						"book_id":  book.Metadata.BookID,
+						"title_ar": book.Metadata.TitleAr,
+						"madhhab":  "shafii",
+						"hf_path":  book.HFPath,
+					},
+				},
+			},
+		},
+	})
+	if err := os.WriteFile(manifestPath, mRaw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outDB := filepath.Join(t.TempDir(), "rollback.db")
+	_, err := pack.Pull(context.Background(), pack.PullOptions{
+		PackName:     "mini-smoke",
+		OutDBPath:    outDB,
+		ManifestPath: manifestPath,
+	})
+	if err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+		t.Fatalf("expected pages.jsonl sha256 mismatch error, got %v", err)
+	}
+
+	st, err := store.Open(outDB, store.OpenOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("open DB after rollback: %v", err)
+	}
+	defer st.Close()
+	has, err := st.HasBook(context.Background(), book.Metadata.BookID)
+	if err != nil {
+		t.Fatalf("HasBook: %v", err)
+	}
+	if has {
+		t.Fatalf("expected book %d rolled back on sha256 mismatch, but HasBook=true", book.Metadata.BookID)
 	}
 }
 

@@ -38,6 +38,7 @@ type PullOptions struct {
 	Resume       bool
 	CacheDir     string
 	HFToken      string
+	UserAgent    string
 	HTTPClient   *http.Client
 	Progress     io.Writer
 }
@@ -51,6 +52,7 @@ type PullResult struct {
 	BooksSkipped int    `json:"books_skipped"`
 	PagesLoaded  int    `json:"pages_loaded"`
 	QuranLoaded  int    `json:"quran_loaded"`
+	QuranSkipped bool   `json:"quran_skipped,omitempty"`
 	BytesCopied  int64  `json:"bytes_copied"`
 }
 
@@ -75,6 +77,9 @@ func Pull(ctx context.Context, opts PullOptions) (PullResult, error) {
 	}
 	if opts.HFToken == "" {
 		opts.HFToken = strings.TrimSpace(os.Getenv("HF_TOKEN"))
+	}
+	if strings.TrimSpace(opts.UserAgent) == "" {
+		opts.UserAgent = "shamela-engine"
 	}
 
 	switch pk.SourceType {
@@ -160,9 +165,9 @@ func pullShamela4JSONL(ctx context.Context, manifest *Manifest, pk *Pack, opts P
 
 		fmt.Fprintf(opts.Progress, "[%d/%d] fetching book %d (%s)...\n", i+1, len(pk.Books), b.BookID, b.TitleAr)
 
-		// Download manifest.json (optional checksums), book_metadata.json, toc.jsonl, pages.jsonl.
+		// Download manifest.json (optional checksums), book_metadata.json, toc.jsonl, and stream pages.jsonl.
 		var expectedSHA = make(map[string]string)
-		if mfBytes, err := fetchURLBytes(ctx, opts.HTTPClient, opts.HFToken, buildHFFileURL(baseURL, b.HFPath, "manifest.json")); err == nil {
+		if mfBytes, err := fetchURLBytes(ctx, opts.HTTPClient, opts.HFToken, opts.UserAgent, buildHFFileURL(baseURL, b.HFPath, "manifest.json")); err == nil {
 			res.BytesCopied += int64(len(mfBytes))
 			var mf bookManifest
 			if json.Unmarshal(mfBytes, &mf) == nil {
@@ -174,7 +179,7 @@ func pullShamela4JSONL(ctx context.Context, manifest *Manifest, pk *Pack, opts P
 			}
 		}
 
-		metaBytes, err := fetchURLBytes(ctx, opts.HTTPClient, opts.HFToken, buildHFFileURL(baseURL, b.HFPath, "book_metadata.json"))
+		metaBytes, err := fetchURLBytes(ctx, opts.HTTPClient, opts.HFToken, opts.UserAgent, buildHFFileURL(baseURL, b.HFPath, "book_metadata.json"))
 		if err != nil {
 			return res, fmt.Errorf("book %d metadata: %w", b.BookID, err)
 		}
@@ -194,7 +199,7 @@ func pullShamela4JSONL(ctx context.Context, manifest *Manifest, pk *Pack, opts P
 		}
 
 		var tocs []store.TOCInput
-		tocBytes, tocErr := fetchURLBytes(ctx, opts.HTTPClient, opts.HFToken, buildHFFileURL(baseURL, b.HFPath, "toc.jsonl"))
+		tocBytes, tocErr := fetchURLBytes(ctx, opts.HTTPClient, opts.HFToken, opts.UserAgent, buildHFFileURL(baseURL, b.HFPath, "toc.jsonl"))
 		if tocErr == nil {
 			res.BytesCopied += int64(len(tocBytes))
 			if err := verifySHA256Bytes("toc.jsonl", tocBytes, expectedSHA["toc.jsonl"]); err != nil {
@@ -206,30 +211,29 @@ func pullShamela4JSONL(ctx context.Context, manifest *Manifest, pk *Pack, opts P
 			}
 		}
 
-		pagesBytes, err := fetchURLBytes(ctx, opts.HTTPClient, opts.HFToken, buildHFFileURL(baseURL, b.HFPath, "pages.jsonl"))
+		pagesLoaded, pageBytes, err := ingestBookPagesStream(ctx, st, opts, baseURL, b, bookMeta, tocs, expectedSHA["pages.jsonl"])
+		res.BytesCopied += pageBytes
 		if err != nil {
-			return res, fmt.Errorf("book %d pages.jsonl: %w", b.BookID, err)
-		}
-		res.BytesCopied += int64(len(pagesBytes))
-		if err := verifySHA256Bytes("pages.jsonl", pagesBytes, expectedSHA["pages.jsonl"]); err != nil {
-			return res, fmt.Errorf("book %d: %w", b.BookID, err)
-		}
-
-		pages, err := parsePagesJSONL(pagesBytes, bookMeta.BookID)
-		if err != nil {
-			return res, fmt.Errorf("book %d pages.jsonl: %w", b.BookID, err)
-		}
-
-		if err := st.UpsertBookBatch(ctx, bookMeta, tocs, pages); err != nil {
-			return res, fmt.Errorf("ingest book %d: %w", b.BookID, err)
+			return res, err
 		}
 		res.BooksLoaded++
-		res.PagesLoaded += len(pages)
+		res.PagesLoaded += pagesLoaded
 	}
 
 	if opts.WithQuran && ds.QuranMetaPath != "" {
+		if opts.Resume {
+			existingQuran, err := st.QuranVerseCount(ctx)
+			if err != nil {
+				return res, fmt.Errorf("check existing quran verses: %w", err)
+			}
+			if existingQuran > 0 {
+				res.QuranSkipped = true
+				fmt.Fprintf(opts.Progress, "skip existing Quran verses (%d)\n", existingQuran)
+				return res, nil
+			}
+		}
 		fmt.Fprintf(opts.Progress, "fetching Quran verses (%s)...\n", ds.QuranMetaPath)
-		qBytes, err := fetchURLBytes(ctx, opts.HTTPClient, opts.HFToken, buildHFFileURL(baseURL, ds.QuranMetaPath))
+		qBytes, err := fetchURLBytes(ctx, opts.HTTPClient, opts.HFToken, opts.UserAgent, buildHFFileURL(baseURL, ds.QuranMetaPath))
 		if err != nil {
 			return res, fmt.Errorf("fetch quran verses: %w", err)
 		}
@@ -245,6 +249,80 @@ func pullShamela4JSONL(ctx context.Context, manifest *Manifest, pk *Pack, opts P
 	}
 
 	return res, nil
+}
+
+type byteCountWriter int64
+
+func (w *byteCountWriter) Write(p []byte) (int, error) {
+	*w += byteCountWriter(len(p))
+	return len(p), nil
+}
+
+func ingestBookPagesStream(
+	ctx context.Context,
+	st *store.Store,
+	opts PullOptions,
+	baseURL string,
+	b BookSpec,
+	bookMeta store.BookInput,
+	tocs []store.TOCInput,
+	expectedPagesSHA string,
+) (int, int64, error) {
+	pagesURL := buildHFFileURL(baseURL, b.HFPath, "pages.jsonl")
+	resp, err := openURLStream(ctx, opts.HTTPClient, opts.HFToken, opts.UserAgent, pagesURL)
+	if err != nil {
+		return 0, 0, fmt.Errorf("book %d pages.jsonl: %w", b.BookID, err)
+	}
+	defer resp.Body.Close()
+
+	var bytesRead byteCountWriter
+	hasher := sha256.New()
+	reader := io.TeeReader(resp.Body, io.MultiWriter(hasher, &bytesRead))
+
+	pagesLoaded, err := st.UpsertBookStream(ctx, bookMeta, tocs, func(emit func(store.PageInput) error) error {
+		sc := bufio.NewScanner(reader)
+		sc.Buffer(make([]byte, 64*1024), maxJSONLLineBytes)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" {
+				continue
+			}
+			var r rawPageRow
+			if err := json.Unmarshal([]byte(line), &r); err != nil {
+				return fmt.Errorf("book %d pages.jsonl: %w", b.BookID, err)
+			}
+			fn := ""
+			if s, ok := r.Footnotes.(string); ok {
+				fn = s
+			}
+			bid := r.BookID
+			if bid <= 0 {
+				bid = bookMeta.BookID
+			}
+			if err := emit(store.PageInput{
+				PageID:      r.PageID,
+				BookID:      bid,
+				Vol:         canonical.ParsePart(r.Part),
+				PageNum:     r.PageNum,
+				SequenceNum: r.SequenceNum,
+				Body:        r.Body,
+				Footnotes:   fn,
+			}); err != nil {
+				return fmt.Errorf("ingest book %d: %w", b.BookID, err)
+			}
+		}
+		if err := sc.Err(); err != nil {
+			return fmt.Errorf("book %d pages.jsonl: %w", b.BookID, err)
+		}
+		if expectedPagesSHA != "" {
+			got := hex.EncodeToString(hasher.Sum(nil))
+			if !strings.EqualFold(got, expectedPagesSHA) {
+				return fmt.Errorf("book %d: pages.jsonl sha256 mismatch: got %s, expected %s", b.BookID, got, expectedPagesSHA)
+			}
+		}
+		return nil
+	})
+	return pagesLoaded, int64(bytesRead), err
 }
 
 func pullFullZstSQLite(ctx context.Context, manifest *Manifest, pk *Pack, opts PullOptions) (PullResult, error) {
@@ -381,23 +459,11 @@ func streamZstPart(ctx context.Context, opts PullOptions, baseURL string, part Z
 	}
 
 	partURL := buildHFFileURL(baseURL, part.Filename)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, partURL, nil)
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("User-Agent", "shamela-engine/0.1.0")
-	if opts.HFToken != "" {
-		req.Header.Set("Authorization", "Bearer "+opts.HFToken)
-	}
-	resp, err := opts.HTTPClient.Do(req)
+	resp, err := openURLStream(ctx, opts.HTTPClient, opts.HFToken, opts.UserAgent, partURL)
 	if err != nil {
 		return 0, err
 	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, fmt.Errorf("HTTP %d from %s", resp.StatusCode, partURL)
-	}
 
 	h := sha256.New()
 	writers := []io.Writer{dst, h}
@@ -475,7 +541,35 @@ func buildHFFileURL(base string, parts ...string) string {
 	return strings.TrimRight(base, "/") + "/" + strings.Join(segs, "/")
 }
 
-func fetchURLBytes(ctx context.Context, client *http.Client, token, rawURL string) ([]byte, error) {
+func openURLStreamOnce(ctx context.Context, client *http.Client, token, userAgent, rawURL string) (*http.Response, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if strings.TrimSpace(userAgent) == "" {
+		userAgent = "shamela-engine"
+	}
+	req.Header.Set("User-Agent", userAgent)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, true, err
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return resp, false, nil
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+
+	retryable := resp.StatusCode == http.StatusTooManyRequests ||
+		resp.StatusCode == http.StatusRequestTimeout ||
+		resp.StatusCode >= 500
+	return nil, retryable, fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
+}
+
+func openURLStream(ctx context.Context, client *http.Client, token, userAgent, rawURL string) (*http.Response, error) {
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
@@ -485,32 +579,42 @@ func fetchURLBytes(ctx context.Context, client *http.Client, token, rawURL strin
 			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
 			}
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-		if err != nil {
-			return nil, err
+		resp, retryable, err := openURLStreamOnce(ctx, client, token, userAgent, rawURL)
+		if err == nil {
+			return resp, nil
 		}
-		req.Header.Set("User-Agent", "shamela-engine/0.1.0")
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
+		lastErr = err
+		if !retryable {
+			break
 		}
-		resp, err := client.Do(req)
+	}
+	return nil, lastErr
+}
+
+func fetchURLBytes(ctx context.Context, client *http.Client, token, userAgent, rawURL string) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
+			}
+		}
+		resp, retryable, err := openURLStreamOnce(ctx, client, token, userAgent, rawURL)
 		if err != nil {
 			lastErr = err
+			if !retryable {
+				break
+			}
 			continue
 		}
 		body, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		if readErr != nil {
-			lastErr = readErr
-			continue
-		}
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if readErr == nil {
 			return body, nil
 		}
-		lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
-		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			break
-		}
+		lastErr = readErr
 	}
 	return nil, lastErr
 }
@@ -547,40 +651,6 @@ func parseTOCJSONL(raw []byte) ([]store.TOCInput, error) {
 			ParentID:       r.ParentID,
 			ShamelaTitleID: r.ShamelaTitleID,
 			TitleText:      r.TitleText,
-		})
-	}
-	return out, sc.Err()
-}
-
-func parsePagesJSONL(raw []byte, bookID int) ([]store.PageInput, error) {
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	sc.Buffer(make([]byte, 64*1024), maxJSONLLineBytes)
-	var out []store.PageInput
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		var r rawPageRow
-		if err := json.Unmarshal([]byte(line), &r); err != nil {
-			return nil, err
-		}
-		fn := ""
-		if s, ok := r.Footnotes.(string); ok {
-			fn = s
-		}
-		bid := r.BookID
-		if bid <= 0 {
-			bid = bookID
-		}
-		out = append(out, store.PageInput{
-			PageID:      r.PageID,
-			BookID:      bid,
-			Vol:         canonical.ParsePart(r.Part),
-			PageNum:     r.PageNum,
-			SequenceNum: r.SequenceNum,
-			Body:        r.Body,
-			Footnotes:   fn,
 		})
 	}
 	return out, sc.Err()

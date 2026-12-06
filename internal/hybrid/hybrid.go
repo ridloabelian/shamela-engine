@@ -19,9 +19,10 @@ const DefaultRRFK = 60.0
 
 // VectorFilter specifies metadata predicates pushed to a vector backend.
 type VectorFilter struct {
-	BookID     int `json:"book_id,omitempty"`
-	DeathAHMin int `json:"death_ah_min,omitempty"`
-	DeathAHMax int `json:"death_ah_max,omitempty"`
+	BookID         int          `json:"book_id,omitempty"`
+	DeathAHMin     int          `json:"death_ah_min,omitempty"`
+	DeathAHMax     int          `json:"death_ah_max,omitempty"`
+	AllowedBookIDs map[int]bool `json:"-"`
 }
 
 // VectorHit represents one dense vector similarity match.
@@ -188,8 +189,8 @@ func (s *Searcher) Search(ctx context.Context, req store.SearchRequest) (HybridR
 		wg           sync.WaitGroup
 		bm25Resp     store.SearchResponse
 		bm25Err      error
-		vecHits      []VectorHit
-		vecErr       error
+		queryVec     []float32
+		embedErr     error
 		allowedBooks map[int]bool
 		filterErr    error
 	)
@@ -201,16 +202,7 @@ func (s *Searcher) Search(ctx context.Context, req store.SearchRequest) (HybridR
 	}()
 	go func() {
 		defer wg.Done()
-		vec, err := s.Embedder.EmbedQuery(ctx, req.Query)
-		if err != nil {
-			vecErr = err
-			return
-		}
-		vecHits, vecErr = s.Backend.SearchVector(ctx, vec, VectorFilter{
-			BookID:     resolvedBookID,
-			DeathAHMin: req.DeathAHMin,
-			DeathAHMax: req.DeathAHMax,
-		}, candLimit)
+		queryVec, embedErr = s.Embedder.EmbedQuery(ctx, req.Query)
 	}()
 	if hasMetaFilter {
 		wg.Add(1)
@@ -230,11 +222,25 @@ func (s *Searcher) Search(ctx context.Context, req store.SearchRequest) (HybridR
 	if bm25Err != nil {
 		return HybridResponse{}, bm25Err
 	}
-	if vecErr != nil {
-		return HybridResponse{}, fmt.Errorf("vector search (%s): %w", s.Backend.Name(), vecErr)
+	if embedErr != nil {
+		return HybridResponse{}, fmt.Errorf("embedder query: %w", embedErr)
 	}
 	if filterErr != nil {
 		return HybridResponse{}, fmt.Errorf("resolve scholarly filter parity: %w", filterErr)
+	}
+
+	var vecHits []VectorHit
+	if !(hasMetaFilter && len(allowedBooks) == 0) {
+		var vecErr error
+		vecHits, vecErr = s.Backend.SearchVector(ctx, queryVec, VectorFilter{
+			BookID:         resolvedBookID,
+			DeathAHMin:     req.DeathAHMin,
+			DeathAHMax:     req.DeathAHMax,
+			AllowedBookIDs: allowedBooks,
+		}, candLimit)
+		if vecErr != nil {
+			return HybridResponse{}, fmt.Errorf("vector search (%s): %w", s.Backend.Name(), vecErr)
+		}
 	}
 
 	bm25Docs := make([]RankedDoc, 0, len(bm25Resp.Hits))
@@ -302,6 +308,55 @@ func (s *Searcher) Search(ctx context.Context, req store.SearchRequest) (HybridR
 		fused = fused[offset:]
 		if len(fused) > limit {
 			fused = fused[:limit]
+		}
+	}
+
+	var missingURIs []string
+	for _, h := range fused {
+		if h.CanonicalURI == "" {
+			continue
+		}
+		if h.Snippet == "" || h.Title == "" || h.Category == "" || (h.Kind == "book" && h.Madhhab == "") {
+			missingURIs = append(missingURIs, h.CanonicalURI)
+		}
+	}
+	if len(missingURIs) > 0 {
+		hydrated, err := s.Store.HydrateHitsByURI(ctx, missingURIs)
+		if err != nil {
+			return HybridResponse{}, fmt.Errorf("hydrate hybrid hits: %w", err)
+		}
+		for i := range fused {
+			hyd, ok := hydrated[fused[i].CanonicalURI]
+			if !ok {
+				continue
+			}
+			if fused[i].Snippet == "" {
+				fused[i].Snippet = hyd.Snippet
+			}
+			if fused[i].Title == "" {
+				fused[i].Title = hyd.Title
+			}
+			if fused[i].Author == "" {
+				fused[i].Author = hyd.Author
+			}
+			if fused[i].AuthorID == 0 {
+				fused[i].AuthorID = hyd.AuthorID
+			}
+			if fused[i].DeathAH == 0 {
+				fused[i].DeathAH = hyd.DeathAH
+			}
+			if fused[i].Category == "" {
+				fused[i].Category = hyd.Category
+			}
+			if fused[i].Madhhab == "" {
+				fused[i].Madhhab = hyd.Madhhab
+			}
+			if fused[i].ShamelaID == 0 {
+				fused[i].ShamelaID = hyd.ShamelaID
+			}
+			if fused[i].PointID == "" {
+				fused[i].PointID = hyd.PointID
+			}
 		}
 	}
 

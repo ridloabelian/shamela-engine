@@ -3,6 +3,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -62,7 +63,11 @@ func NewHandler(opts Options) http.Handler {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		statusCode := http.StatusOK
+		if !h.FTS5Ready {
+			statusCode = http.StatusServiceUnavailable
+		}
+		writeJSON(w, statusCode, map[string]any{
 			"status":         h.Status,
 			"version":        version,
 			"hybrid_enabled": searcher.Config.Enabled,
@@ -122,7 +127,7 @@ func NewHandler(opts Options) http.Handler {
 		metrics.ObserveSearch(modeLabel, time.Since(t0))
 
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			writeErr(w, classifySearchErrorStatus(err), err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, resp)
@@ -142,7 +147,11 @@ func NewHandler(opts Options) http.Handler {
 			Offset:     queryInt(q.Get("offset"), 0),
 		})
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			status := http.StatusInternalServerError
+			if errors.Is(err, store.ErrUnsupportedFilter) {
+				status = http.StatusBadRequest
+			}
+			writeErr(w, status, err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"count": len(books), "books": books})
@@ -223,7 +232,11 @@ func NewHandler(opts Options) http.Handler {
 			Offset:     queryInt(q.Get("offset"), 0),
 		})
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			status := http.StatusInternalServerError
+			if errors.Is(err, store.ErrUnsupportedFilter) {
+				status = http.StatusBadRequest
+			}
+			writeErr(w, status, err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"count": len(authors), "authors": authors})
@@ -277,7 +290,38 @@ func NewHandler(opts Options) http.Handler {
 		writeJSON(w, http.StatusOK, cit)
 	}))
 
-	return mux
+	return recoverMiddleware(mux)
+}
+
+func recoverMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				writeErr(w, http.StatusInternalServerError, "internal server error")
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func classifySearchErrorStatus(err error) int {
+	if errors.Is(err, store.ErrUnsupportedFilter) {
+		return http.StatusBadRequest
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "empty or unsearchable Arabic query"),
+		strings.Contains(msg, "hybrid mode enabled but vector backend"):
+		return http.StatusBadRequest
+	case strings.HasPrefix(msg, "embedder "),
+		strings.HasPrefix(msg, "vector search ("):
+		return http.StatusBadGateway
+	default:
+		return http.StatusInternalServerError
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

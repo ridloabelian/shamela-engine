@@ -1,7 +1,9 @@
 package httpapi_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -117,6 +119,81 @@ func TestHTTPAPIEndpoints(t *testing.T) {
 			if !strings.Contains(body, want) {
 				t.Fatalf("/metrics missing %q:\n%s", want, body)
 			}
+		}
+	})
+}
+
+type failingEmbedder struct{}
+
+func (failingEmbedder) EmbedQuery(context.Context, string) ([]float32, error) {
+	return nil, errors.New("connection refused")
+}
+
+type failingVectorBackend struct{}
+
+func (failingVectorBackend) Name() string { return "mock-qdrant" }
+func (failingVectorBackend) SearchVector(context.Context, []float32, hybrid.VectorFilter, int) ([]hybrid.VectorHit, error) {
+	return nil, errors.New("upstream 503")
+}
+
+type staticEmbedder struct{}
+
+func (staticEmbedder) EmbedQuery(context.Context, string) ([]float32, error) {
+	return []float32{1, 0, 0, 0}, nil
+}
+
+func TestHTTPAPIErrorStatusMapping(t *testing.T) {
+	t.Run("bm25_chunks unsupported filters return 400", func(t *testing.T) {
+		chunksStore := testutil.NewBM25ChunksTestStore(t)
+		h := httpapi.NewHandler(httpapi.Options{
+			Store:   chunksStore,
+			Version: "v0.1.0-test",
+		})
+		for _, path := range []string{
+			"/v1/search?q=" + url.QueryEscape("الطهارة") + "&death_ah_min=150",
+			"/v1/books?century_ah=4",
+			"/v1/authors?death_ah_min=150",
+		} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			if rr.Code != http.StatusBadRequest {
+				t.Fatalf("GET %s = %d (want 400): %s", path, rr.Code, rr.Body.String())
+			}
+		}
+	})
+
+	t.Run("hybrid upstream embedder or vector failure returns 502", func(t *testing.T) {
+		st := testutil.NewNativeTestStore(t)
+
+		hEmbedFail := httpapi.NewHandler(httpapi.Options{
+			Store: st,
+			Searcher: &hybrid.Searcher{
+				Store:    st,
+				Embedder: failingEmbedder{},
+				Backend:  failingVectorBackend{},
+				Config:   hybrid.Config{Enabled: true},
+			},
+		})
+		rr1 := httptest.NewRecorder()
+		hEmbedFail.ServeHTTP(rr1, httptest.NewRequest(http.MethodGet, "/v1/search?q="+url.QueryEscape("الطهارة"), nil))
+		if rr1.Code != http.StatusBadGateway {
+			t.Fatalf("embedder fail status = %d, want 502: %s", rr1.Code, rr1.Body.String())
+		}
+
+		hVecFail := httpapi.NewHandler(httpapi.Options{
+			Store: st,
+			Searcher: &hybrid.Searcher{
+				Store:    st,
+				Embedder: staticEmbedder{},
+				Backend:  failingVectorBackend{},
+				Config:   hybrid.Config{Enabled: true},
+			},
+		})
+		rr2 := httptest.NewRecorder()
+		hVecFail.ServeHTTP(rr2, httptest.NewRequest(http.MethodGet, "/v1/search?q="+url.QueryEscape("الطهارة"), nil))
+		if rr2.Code != http.StatusBadGateway {
+			t.Fatalf("vector fail status = %d, want 502: %s", rr2.Code, rr2.Body.String())
 		}
 	})
 }
