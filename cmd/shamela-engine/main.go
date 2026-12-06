@@ -18,6 +18,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/ridloabelian/shamela-engine/internal/canonical"
 	"github.com/ridloabelian/shamela-engine/internal/httpapi"
 	"github.com/ridloabelian/shamela-engine/internal/hybrid"
 	"github.com/ridloabelian/shamela-engine/internal/mcpserver"
@@ -25,7 +26,7 @@ import (
 	"github.com/ridloabelian/shamela-engine/internal/store"
 )
 
-var version = "v0.1.0"
+var version = "v0.2.0"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -56,6 +57,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runSearch(ctx, args[1:], stdout, stderr)
 	case "page":
 		return runPage(ctx, args[1:], stdout, stderr)
+	case "quran":
+		return runQuran(ctx, args[1:], stdout, stderr)
+	case "books":
+		return runBooks(ctx, args[1:], stdout, stderr)
+	case "authors":
+		return runAuthors(ctx, args[1:], stdout, stderr)
+	case "categories":
+		return runCategories(ctx, args[1:], stdout, stderr)
+	case "health":
+		return runHealth(ctx, args[1:], stdout, stderr)
 	case "cite":
 		return runCite(ctx, args[1:], stdout, stderr)
 	case "mcp":
@@ -73,15 +84,20 @@ func printUsage(w io.Writer) {
 
 Usage:
   shamela-engine pack list [--manifest path] [--json]
-  shamela-engine pack pull <pack> [--out path] [--with-quran] [--resume] [--cache-dir path] [--manifest path] [--json]
+  shamela-engine pack pull [<pack>] [--books id1,id2] [--out path] [--with-quran] [--resume] [--cache-dir path] [--manifest path] [--json]
   shamela-engine search <query> [--db path] [--book N] [--author N] [--category S] [--madhhab S]
                                 [--death-min N] [--death-max N] [--with-quran] [--no-stem]
                                 [--hybrid] [--vector-index path] [--qdrant-url url] [--embed-url url]
                                 [--limit N] [--offset N] [--json]
   shamela-engine page <book_id> <page> [--vol N] [--context N] [--db path] [--json]
+  shamela-engine quran <surah:ayah | surah ayah | surah:start-end> [--uri quran:S:A] [--end N] [--context N] [--db path] [--json]
+  shamela-engine books [--q S] [--author N] [--category S] [--madhhab S] [--death-min N] [--death-max N] [--century N] [--limit N] [--offset N] [--db path] [--json]
+  shamela-engine authors [--q S] [--death-min N] [--death-max N] [--limit N] [--offset N] [--db path] [--json]
+  shamela-engine categories [--db path] [--json]
+  shamela-engine health [--db path] [--json]
   shamela-engine cite <book_id> <page> [--vol N] [--style arabic|academic|markdown] [--db path] [--json]
   shamela-engine mcp [--db path] [--transport stdio|http] [--listen 127.0.0.1:8091] [--endpoint /mcp] [--hybrid ...]
-  shamela-engine serve [--db path] [--listen :8090] [--hybrid ...]
+  shamela-engine serve [--db path] [--listen :8090] [--with-mcp] [--mcp-endpoint /mcp] [--cors-origin origin] [--hybrid ...]
   shamela-engine version
 `)
 }
@@ -183,11 +199,12 @@ func runPack(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	case "pull":
 		fs := flag.NewFlagSet("pack pull", flag.ContinueOnError)
 		fs.SetOutput(stderr)
-		var outPath, manifestPath, cacheDir string
+		var outPath, manifestPath, cacheDir, booksCSV string
 		var withQuran, resume, jsonOut bool
 		fs.StringVar(&outPath, "out", defaultDBPath(), "Target SQLite database file path")
 		fs.StringVar(&manifestPath, "manifest", "", "Optional custom packs/manifest.json path")
 		fs.StringVar(&cacheDir, "cache-dir", "", "Optional directory to cache split .zst parts")
+		fs.StringVar(&booksCSV, "books", "", "Optional comma-separated Shamela book IDs to pull selectively")
 		fs.BoolVar(&withQuran, "with-quran", false, "Also pull standalone 6,236 Quran verses (_meta/quran_verses.jsonl)")
 		fs.BoolVar(&resume, "resume", true, "Skip already-ingested books or verified cached parts")
 		fs.BoolVar(&jsonOut, "json", false, "Emit JSON summary output")
@@ -195,15 +212,24 @@ func runPack(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		if err := fs.Parse(reorderArgs(args[1:], boolFlags)); err != nil {
 			return err
 		}
-		if fs.NArg() < 1 {
-			return fmt.Errorf("usage: shamela-engine pack pull <pack> [--out shamela.db]")
+		bookIDs, err := parseIntCSV(booksCSV)
+		if err != nil {
+			return fmt.Errorf("invalid --books list: %w", err)
+		}
+		if len(bookIDs) == 0 && fs.NArg() < 1 {
+			return fmt.Errorf("usage: shamela-engine pack pull [<pack>] [--books id1,id2] [--out shamela.db]")
+		}
+		var packName string
+		if fs.NArg() > 0 {
+			packName = fs.Arg(0)
 		}
 		prog := stdout
 		if jsonOut {
 			prog = stderr
 		}
 		res, err := pack.Pull(ctx, pack.PullOptions{
-			PackName:     fs.Arg(0),
+			PackName:     packName,
+			BookIDs:      bookIDs,
 			OutDBPath:    outPath,
 			ManifestPath: manifestPath,
 			WithQuran:    withQuran,
@@ -218,8 +244,8 @@ func runPack(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		if jsonOut {
 			return writeJSONOut(stdout, res)
 		}
-		fmt.Fprintf(stdout, "pack %q ready at %s (books=%d skipped=%d pages=%d quran=%d)\n",
-			res.Pack, res.OutDBPath, res.BooksLoaded, res.BooksSkipped, res.PagesLoaded, res.QuranLoaded)
+		fmt.Fprintf(stdout, "pack %q ready at %s (books=%d skipped=%d pages=%d quran=%d quran_skipped=%v)\n",
+			res.Pack, res.OutDBPath, res.BooksLoaded, res.BooksSkipped, res.PagesLoaded, res.QuranLoaded, res.QuranSkipped)
 		return nil
 
 	default:
@@ -345,6 +371,291 @@ func runPage(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	return nil
 }
 
+func runQuran(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("quran", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var dbPath, uri string
+	var endAyah, ctxWin int
+	var jsonOut bool
+	fs.StringVar(&dbPath, "db", defaultDBPath(), "Path to shamela-engine SQLite database")
+	fs.StringVar(&uri, "uri", "", "Optional canonical Quran URI (quran:<surah>:<ayah>)")
+	fs.IntVar(&endAyah, "end", 0, "Optional ending ayah number for a verse range")
+	fs.IntVar(&ctxWin, "context", 1, "Surrounding context ayahs before/after")
+	fs.BoolVar(&jsonOut, "json", false, "Emit JSON output")
+	if err := fs.Parse(reorderArgs(args, map[string]bool{"json": true})); err != nil {
+		return err
+	}
+
+	var surah, ayah int
+	switch {
+	case strings.TrimSpace(uri) != "":
+		ref, err := canonical.ParseURI(uri)
+		if err != nil {
+			return err
+		}
+		if ref.Kind != canonical.KindQuran {
+			return fmt.Errorf("expected quran URI, got %q", uri)
+		}
+		surah, ayah = ref.Surah, ref.Ayah
+	case fs.NArg() == 0:
+		return fmt.Errorf("usage: shamela-engine quran <surah:ayah | surah ayah | surah:start-end> [--end N] [--context N]")
+	case strings.Contains(fs.Arg(0), ":"):
+		parts := strings.SplitN(fs.Arg(0), ":", 2)
+		sNum, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+		if err != nil {
+			return fmt.Errorf("invalid surah in %q", fs.Arg(0))
+		}
+		surah = sNum
+		right := strings.TrimSpace(parts[1])
+		if strings.Contains(right, "-") {
+			bounds := strings.SplitN(right, "-", 2)
+			aStart, err1 := strconv.Atoi(strings.TrimSpace(bounds[0]))
+			aEnd, err2 := strconv.Atoi(strings.TrimSpace(bounds[1]))
+			if err1 != nil || err2 != nil {
+				return fmt.Errorf("invalid ayah range in %q", fs.Arg(0))
+			}
+			ayah = aStart
+			if endAyah == 0 {
+				endAyah = aEnd
+			}
+		} else {
+			aNum, err := strconv.Atoi(right)
+			if err != nil {
+				return fmt.Errorf("invalid ayah in %q", fs.Arg(0))
+			}
+			ayah = aNum
+		}
+	case fs.NArg() >= 2:
+		sNum, err1 := strconv.Atoi(fs.Arg(0))
+		aNum, err2 := strconv.Atoi(fs.Arg(1))
+		if err1 != nil || err2 != nil {
+			return fmt.Errorf("surah and ayah must be integers")
+		}
+		surah, ayah = sNum, aNum
+	default:
+		sNum, err := strconv.Atoi(fs.Arg(0))
+		if err != nil {
+			return fmt.Errorf("surah must be an integer")
+		}
+		surah, ayah = sNum, 1
+		if endAyah == 0 {
+			endAyah = 10
+		}
+	}
+
+	st, err := store.Open(dbPath, store.OpenOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	if endAyah > 0 {
+		surahName, _, ok := canonical.SurahInfo(surah)
+		if !ok {
+			return fmt.Errorf("invalid surah %d (expected 1..114)", surah)
+		}
+		verses, err := st.GetQuranRange(ctx, surah, ayah, endAyah)
+		if err != nil {
+			return err
+		}
+		if jsonOut {
+			return writeJSONOut(stdout, map[string]any{
+				"surah":         surah,
+				"surah_name_ar": surahName,
+				"count":         len(verses),
+				"verses":        verses,
+			})
+		}
+		fmt.Fprintf(stdout, "سورة %s (%d:%d-%d)\n", surahName, surah, verses[0].Ayah, verses[len(verses)-1].Ayah)
+		for _, v := range verses {
+			text := v.Uthmani
+			if text == "" {
+				text = v.Body
+			}
+			fmt.Fprintf(stdout, "[%s] %s\n", v.CanonicalURI, text)
+		}
+		return nil
+	}
+
+	res, err := st.GetQuranVerse(ctx, surah, ayah, ctxWin)
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return writeJSONOut(stdout, res)
+	}
+	fmt.Fprintf(stdout, "URI: %s | سورة %s (%d:%d)\n", res.CanonicalURI, res.Verse.SurahNameAr, res.Verse.Surah, res.Verse.Ayah)
+	for _, v := range res.PrevVerses {
+		fmt.Fprintf(stdout, "\n--- [prev %s] ---\n%s\n", v.CanonicalURI, quranDisplayText(v))
+	}
+	fmt.Fprintf(stdout, "\n=== [%s] ===\n%s\n", res.CanonicalURI, quranDisplayText(res.Verse))
+	for _, v := range res.NextVerses {
+		fmt.Fprintf(stdout, "\n--- [next %s] ---\n%s\n", v.CanonicalURI, quranDisplayText(v))
+	}
+	return nil
+}
+
+func quranDisplayText(v store.QuranVerseRecord) string {
+	if v.Uthmani != "" {
+		return v.Uthmani
+	}
+	return v.Body
+}
+
+func runBooks(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("books", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var dbPath, query, category, madhhab string
+	var authorID, deathMin, deathMax, century, limit, offset int
+	var jsonOut bool
+	fs.StringVar(&dbPath, "db", defaultDBPath(), "Path to shamela-engine SQLite database")
+	fs.StringVar(&query, "q", "", "Filter by title or author substring")
+	fs.IntVar(&authorID, "author", 0, "Filter by author_id")
+	fs.StringVar(&category, "category", "", "Filter by category name or ID")
+	fs.StringVar(&madhhab, "madhhab", "", "Filter by madhhab/discipline")
+	fs.IntVar(&deathMin, "death-min", 0, "Minimum author death year AH")
+	fs.IntVar(&deathMax, "death-max", 0, "Maximum author death year AH")
+	fs.IntVar(&century, "century", 0, "Filter by Hijri century (e.g. 4 for 301-400 AH)")
+	fs.IntVar(&limit, "limit", 20, "Maximum books to return")
+	fs.IntVar(&offset, "offset", 0, "Pagination offset")
+	fs.BoolVar(&jsonOut, "json", false, "Emit JSON output")
+	if err := fs.Parse(reorderArgs(args, map[string]bool{"json": true})); err != nil {
+		return err
+	}
+
+	st, err := store.Open(dbPath, store.OpenOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	books, err := st.SearchBooks(ctx, store.BookFilter{
+		Query:      query,
+		AuthorID:   authorID,
+		Category:   category,
+		Madhhab:    madhhab,
+		DeathAHMin: deathMin,
+		DeathAHMax: deathMax,
+		CenturyAH:  century,
+		Limit:      limit,
+		Offset:     offset,
+	})
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return writeJSONOut(stdout, map[string]any{"count": len(books), "books": books})
+	}
+	for _, b := range books {
+		fmt.Fprintf(stdout, "[%d] %s | %s | %s (ت %d هـ) | madhhab=%s\n",
+			b.BookID, b.CanonicalURI, b.Title, b.Author, b.DeathAH, b.Madhhab)
+	}
+	return nil
+}
+
+func runAuthors(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("authors", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var dbPath, query string
+	var deathMin, deathMax, limit, offset int
+	var jsonOut bool
+	fs.StringVar(&dbPath, "db", defaultDBPath(), "Path to shamela-engine SQLite database")
+	fs.StringVar(&query, "q", "", "Filter by author name")
+	fs.IntVar(&deathMin, "death-min", 0, "Minimum Hijri death year")
+	fs.IntVar(&deathMax, "death-max", 0, "Maximum Hijri death year")
+	fs.IntVar(&limit, "limit", 20, "Maximum authors to return")
+	fs.IntVar(&offset, "offset", 0, "Pagination offset")
+	fs.BoolVar(&jsonOut, "json", false, "Emit JSON output")
+	if err := fs.Parse(reorderArgs(args, map[string]bool{"json": true})); err != nil {
+		return err
+	}
+
+	st, err := store.Open(dbPath, store.OpenOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	authors, err := st.SearchAuthors(ctx, store.AuthorFilter{
+		Query:      query,
+		DeathAHMin: deathMin,
+		DeathAHMax: deathMax,
+		Limit:      limit,
+		Offset:     offset,
+	})
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return writeJSONOut(stdout, map[string]any{"count": len(authors), "authors": authors})
+	}
+	for _, a := range authors {
+		fmt.Fprintf(stdout, "[%d] %s (ت %d هـ) | books=%d\n",
+			a.AuthorID, a.Name, a.DeathAH, a.BookCount)
+	}
+	return nil
+}
+
+func runCategories(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("categories", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var dbPath string
+	var jsonOut bool
+	fs.StringVar(&dbPath, "db", defaultDBPath(), "Path to shamela-engine SQLite database")
+	fs.BoolVar(&jsonOut, "json", false, "Emit JSON output")
+	if err := fs.Parse(reorderArgs(args, map[string]bool{"json": true})); err != nil {
+		return err
+	}
+
+	st, err := store.Open(dbPath, store.OpenOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	cats, err := st.ListCategories(ctx)
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return writeJSONOut(stdout, map[string]any{"count": len(cats), "categories": cats})
+	}
+	for _, c := range cats {
+		fmt.Fprintf(stdout, "[%d] %s | madhhab=%s | books=%d\n",
+			c.CategoryID, c.Name, c.Madhhab, c.BookCount)
+	}
+	return nil
+}
+
+func runHealth(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("health", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var dbPath string
+	var jsonOut bool
+	fs.StringVar(&dbPath, "db", defaultDBPath(), "Path to shamela-engine SQLite database")
+	fs.BoolVar(&jsonOut, "json", false, "Emit JSON output")
+	if err := fs.Parse(reorderArgs(args, map[string]bool{"json": true})); err != nil {
+		return err
+	}
+
+	st, err := store.Open(dbPath, store.OpenOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	h, err := st.Health(ctx)
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return writeJSONOut(stdout, h)
+	}
+	fmt.Fprintf(stdout, "status=%s schema=%s size=%.2f MiB books=%d pages=%d authors=%d categories=%d quran=%d fts5_ready=%v\n",
+		h.Status, h.SchemaMode, h.DBSizeMB, h.Books, h.Pages, h.Authors, h.Categories, h.QuranCount, h.FTS5Ready)
+	return nil
+}
+
 func runCite(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("cite", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -444,12 +755,16 @@ func runMCP(ctx context.Context, args []string, _ io.Writer, stderr io.Writer) e
 func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var dbPath, listenAddr string
+	var dbPath, listenAddr, corsOrigin, mcpEndpoint string
+	var withMCP bool
 	var hf hybridFlags
 	fs.StringVar(&dbPath, "db", defaultDBPath(), "Path to shamela-engine SQLite database")
 	fs.StringVar(&listenAddr, "listen", ":8090", "HTTP listen address")
+	fs.StringVar(&corsOrigin, "cors-origin", os.Getenv("SHAMELA_CORS_ORIGIN"), "CORS Access-Control-Allow-Origin value (e.g. *)")
+	fs.BoolVar(&withMCP, "with-mcp", false, "Also mount Streamable HTTP MCP endpoint alongside REST API")
+	fs.StringVar(&mcpEndpoint, "mcp-endpoint", "/mcp", "Streamable HTTP MCP endpoint path when --with-mcp is set")
 	registerHybridFlags(fs, &hf)
-	if err := fs.Parse(reorderArgs(args, map[string]bool{"hybrid": true})); err != nil {
+	if err := fs.Parse(reorderArgs(args, map[string]bool{"hybrid": true, "with-mcp": true})); err != nil {
 		return err
 	}
 
@@ -465,13 +780,35 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 
-	handler := httpapi.NewHandler(httpapi.Options{
-		Store:    st,
-		Searcher: searcher,
-		Version:  version,
-	})
-	slogger.Info("starting shamela-engine REST API", "listen", listenAddr, "schema_mode", st.Mode(), "hybrid", hf.enabled, "version", version)
-	return serveHTTPGracefully(ctx, listenAddr, handler, 30*time.Second)
+	apiOpts := httpapi.Options{
+		Store:      st,
+		Searcher:   searcher,
+		Version:    version,
+		CORSOrigin: corsOrigin,
+	}
+	writeTimeout := 30 * time.Second
+	if withMCP {
+		mcpSrv := mcpserver.NewServer(mcpserver.Dependencies{
+			Store:    st,
+			Searcher: searcher,
+			Version:  version,
+		})
+		apiOpts.MCPHandler = mcpserver.NewHTTPHandler(mcpSrv, mcpEndpoint)
+		apiOpts.MCPEndpoint = mcpEndpoint
+		writeTimeout = 0
+	}
+
+	handler := httpapi.NewHandler(apiOpts)
+	slogger.Info("starting shamela-engine REST API",
+		"listen", listenAddr,
+		"schema_mode", st.Mode(),
+		"hybrid", hf.enabled,
+		"with_mcp", withMCP,
+		"mcp_endpoint", mcpEndpoint,
+		"cors_origin", corsOrigin,
+		"version", version,
+	)
+	return serveHTTPGracefully(ctx, listenAddr, handler, writeTimeout)
 }
 
 func serveHTTPGracefully(ctx context.Context, addr string, handler http.Handler, writeTimeout time.Duration) error {
@@ -539,4 +876,24 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+func parseIntCSV(raw string) ([]int, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]int, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		v, err := strconv.Atoi(p)
+		if err != nil || v <= 0 {
+			return nil, fmt.Errorf("invalid positive integer %q", p)
+		}
+		out = append(out, v)
+	}
+	return out, nil
 }

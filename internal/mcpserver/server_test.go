@@ -81,6 +81,8 @@ func TestMCPAll10ToolsEndToEnd(t *testing.T) {
 		"books_by_period",
 		"format_citation",
 		"engine_health",
+		"get_quran_verse",
+		"get_quran_range",
 	}
 	gotNames := make(map[string]bool)
 	for _, tool := range listRes.Tools {
@@ -167,6 +169,22 @@ func TestMCPAll10ToolsEndToEnd(t *testing.T) {
 	eh := callJSONTool(t, cs, "engine_health", map[string]any{})
 	if eh["status"] != "ok" || eh["fts5_ready"] != true {
 		t.Fatalf("engine_health = %+v", eh)
+	}
+
+	// 11. get_quran_verse (both surah/ayah and uri)
+	gqv1 := callJSONTool(t, cs, "get_quran_verse", map[string]any{"surah": 1, "ayah": 2, "context": 1})
+	if gqv1["canonical_uri"] != "quran:1:2" || len(gqv1["prev_verses"].([]any)) != 1 || len(gqv1["next_verses"].([]any)) != 1 {
+		t.Fatalf("get_quran_verse(1:2) = %+v", gqv1)
+	}
+	gqv2 := callJSONTool(t, cs, "get_quran_verse", map[string]any{"uri": "quran:2:255"})
+	if gqv2["canonical_uri"] != "quran:2:255" {
+		t.Fatalf("get_quran_verse(quran:2:255) = %+v", gqv2)
+	}
+
+	// 12. get_quran_range
+	gqr := callJSONTool(t, cs, "get_quran_range", map[string]any{"surah": 1, "start_ayah": 1, "end_ayah": 4})
+	if int(gqr["count"].(float64)) != 4 || gqr["surah_name_ar"] != "الفاتحة" {
+		t.Fatalf("get_quran_range = %+v", gqr)
 	}
 }
 

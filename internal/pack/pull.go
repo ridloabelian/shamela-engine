@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,12 +34,14 @@ const (
 // PullOptions configures pack downloading and local SQLite ingestion.
 type PullOptions struct {
 	PackName     string
+	BookIDs      []int
 	OutDBPath    string
 	ManifestPath string
 	WithQuran    bool
 	Resume       bool
 	CacheDir     string
 	HFToken      string
+	HFAPIBase    string
 	UserAgent    string
 	HTTPClient   *http.Client
 	Progress     io.Writer
@@ -65,10 +69,6 @@ func Pull(ctx context.Context, opts PullOptions) (PullResult, error) {
 	if err != nil {
 		return PullResult{}, err
 	}
-	pk, err := manifest.Get(opts.PackName)
-	if err != nil {
-		return PullResult{}, err
-	}
 	if opts.Progress == nil {
 		opts.Progress = io.Discard
 	}
@@ -82,6 +82,19 @@ func Pull(ctx context.Context, opts PullOptions) (PullResult, error) {
 		opts.UserAgent = "shamela-engine"
 	}
 
+	if len(opts.BookIDs) > 0 {
+		pk, err := buildSelectiveBookPack(ctx, manifest, opts)
+		if err != nil {
+			return PullResult{}, err
+		}
+		return pullShamela4JSONL(ctx, manifest, pk, opts)
+	}
+
+	pk, err := manifest.Get(opts.PackName)
+	if err != nil {
+		return PullResult{}, err
+	}
+
 	switch pk.SourceType {
 	case SourceHFShamela4JSONL:
 		return pullShamela4JSONL(ctx, manifest, pk, opts)
@@ -90,6 +103,278 @@ func Pull(ctx context.Context, opts PullOptions) (PullResult, error) {
 	default:
 		return PullResult{}, fmt.Errorf("unsupported pack source_type %q", pk.SourceType)
 	}
+}
+
+func buildSelectiveBookPack(ctx context.Context, manifest *Manifest, opts PullOptions) (*Pack, error) {
+	seen := make(map[int]bool, len(opts.BookIDs))
+	wantIDs := make([]int, 0, len(opts.BookIDs))
+	for _, id := range opts.BookIDs {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			wantIDs = append(wantIDs, id)
+		}
+	}
+	if len(wantIDs) == 0 {
+		return nil, fmt.Errorf("specify at least one positive book ID")
+	}
+
+	var basePack *Pack
+	packName := strings.TrimSpace(opts.PackName)
+	if packName != "" {
+		var err error
+		basePack, err = manifest.Get(packName)
+		if err != nil {
+			return nil, err
+		}
+		if basePack.SourceType != SourceHFShamela4JSONL {
+			return nil, fmt.Errorf("--books is only supported for JSONL packs or ad-hoc pulls, not %s", basePack.SourceType)
+		}
+	}
+
+	resolved := make(map[int]BookSpec, len(wantIDs))
+	var missing []int
+	for _, id := range wantIDs {
+		if basePack != nil {
+			if b, ok := findBookInSlice(basePack.Books, id); ok {
+				resolved[id] = b
+				continue
+			}
+		}
+		if b, ok := manifest.FindBookByID(id); ok {
+			resolved[id] = b
+			continue
+		}
+		missing = append(missing, id)
+	}
+
+	ds := manifest.Datasets["shamela4"]
+	repo := strings.TrimSpace(ds.Repo)
+	if repo == "" {
+		repo = "AuthenticIlm/Shamela4_Full_DB"
+	}
+
+	if len(missing) > 0 {
+		fmt.Fprintf(opts.Progress, "resolving %d book(s) from %s catalog...\n", len(missing), repo)
+		hfBooks, err := resolveHFBooks(ctx, opts, repo, missing)
+		if err != nil {
+			return nil, err
+		}
+		for id, b := range hfBooks {
+			resolved[id] = b
+		}
+	}
+
+	var unresolved []int
+	books := make([]BookSpec, 0, len(wantIDs))
+	for _, id := range wantIDs {
+		b, ok := resolved[id]
+		if !ok {
+			unresolved = append(unresolved, id)
+			continue
+		}
+		books = append(books, b)
+	}
+	if len(unresolved) > 0 {
+		return nil, fmt.Errorf("could not find book ID(s) %v in manifest or %s", unresolved, repo)
+	}
+
+	label := packName
+	if label == "" {
+		label = "custom-books"
+	}
+	return &Pack{
+		Name:       label,
+		SourceType: SourceHFShamela4JSONL,
+		SourceRepo: repo,
+		Books:      books,
+	}, nil
+}
+
+func findBookInSlice(books []BookSpec, id int) (BookSpec, bool) {
+	for _, b := range books {
+		if b.BookID == id || (b.ShamelaID > 0 && b.ShamelaID == id) {
+			return b, true
+		}
+	}
+	return BookSpec{}, false
+}
+
+type hfTreeEntry struct {
+	Type string `json:"type"`
+	Path string `json:"path"`
+}
+
+func resolveHFBooks(ctx context.Context, opts PullOptions, repo string, missingIDs []int) (map[int]BookSpec, error) {
+	apiBase := strings.TrimRight(strings.TrimSpace(opts.HFAPIBase), "/")
+	if apiBase == "" {
+		apiBase = "https://huggingface.co/api/datasets"
+	}
+	rootURL := fmt.Sprintf("%s/%s/tree/main", apiBase, repo)
+	rootEntries, err := fetchHFTreeAll(ctx, opts, rootURL)
+	if err != nil {
+		return nil, fmt.Errorf("list dataset root %s: %w", repo, err)
+	}
+
+	var dirs []string
+	for _, e := range rootEntries {
+		if e.Type == "directory" && e.Path != "" && e.Path != "_meta" {
+			dirs = append(dirs, e.Path)
+		}
+	}
+	if len(dirs) == 0 {
+		return nil, nil
+	}
+
+	remaining := make(map[int]bool, len(missingIDs))
+	for _, id := range missingIDs {
+		remaining[id] = true
+	}
+	found := make(map[int]BookSpec, len(missingIDs))
+
+	resolveCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	dirCh := make(chan string, len(dirs))
+	for _, d := range dirs {
+		dirCh <- d
+	}
+	close(dirCh)
+
+	workers := min(6, len(dirs))
+	var (
+		mu       sync.Mutex
+		wg       sync.WaitGroup
+		firstErr error
+	)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for d := range dirCh {
+				if resolveCtx.Err() != nil {
+					return
+				}
+				catURL := buildHFFileURL(fmt.Sprintf("%s/%s/tree/main", apiBase, repo), d)
+				entries, err := fetchHFTreeAll(resolveCtx, opts, catURL)
+				if err != nil {
+					if resolveCtx.Err() == nil {
+						mu.Lock()
+						if firstErr == nil {
+							firstErr = fmt.Errorf("list category %s: %w", d, err)
+						}
+						mu.Unlock()
+					}
+					continue
+				}
+				mu.Lock()
+				for _, e := range entries {
+					if e.Type != "directory" || e.Path == "" {
+						continue
+					}
+					base := path.Base(e.Path)
+					idStr, slug, ok := strings.Cut(base, "__")
+					if !ok {
+						continue
+					}
+					id, convErr := strconv.Atoi(idStr)
+					if convErr != nil || !remaining[id] {
+						continue
+					}
+					found[id] = BookSpec{
+						BookID:  id,
+						HFPath:  e.Path,
+						TitleAr: strings.ReplaceAll(slug, "-", " "),
+					}
+					delete(remaining, id)
+				}
+				done := len(remaining) == 0
+				mu.Unlock()
+				if done {
+					cancel()
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if len(found) < len(missingIDs) && firstErr != nil {
+		return nil, firstErr
+	}
+	return found, nil
+}
+
+func fetchHFTreeAll(ctx context.Context, opts PullOptions, startURL string) ([]hfTreeEntry, error) {
+	var all []hfTreeEntry
+	curURL := startURL
+	for curURL != "" {
+		entries, nextURL, err := fetchHFTreePage(ctx, opts, curURL)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, entries...)
+		curURL = nextURL
+	}
+	return all, nil
+}
+
+func fetchHFTreePage(ctx context.Context, opts PullOptions, rawURL string) ([]hfTreeEntry, string, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, "", ctx.Err()
+			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
+			}
+		}
+		resp, retryable, err := openURLStreamOnce(ctx, opts.HTTPClient, opts.HFToken, opts.UserAgent, rawURL)
+		if err != nil {
+			lastErr = err
+			if !retryable {
+				break
+			}
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+		reqURL := resp.Request.URL
+		linkHdr := resp.Header.Get("Link")
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		var entries []hfTreeEntry
+		if err := json.Unmarshal(body, &entries); err != nil {
+			return nil, "", fmt.Errorf("decode HF tree %s: %w", rawURL, err)
+		}
+		nextURL := ""
+		if nextRef := parseNextLink(linkHdr); nextRef != "" && reqURL != nil {
+			if parsed, err := reqURL.Parse(nextRef); err == nil {
+				nextURL = parsed.String()
+			}
+		}
+		return entries, nextURL, nil
+	}
+	return nil, "", lastErr
+}
+
+func parseNextLink(header string) string {
+	for _, part := range strings.Split(header, ",") {
+		part = strings.TrimSpace(part)
+		if !strings.Contains(part, `rel="next"`) {
+			continue
+		}
+		start := strings.IndexByte(part, '<')
+		end := strings.IndexByte(part, '>')
+		if start != -1 && end > start+1 {
+			return part[start+1 : end]
+		}
+	}
+	return ""
 }
 
 type bookManifest struct {

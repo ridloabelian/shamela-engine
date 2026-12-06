@@ -11,15 +11,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ridloabelian/shamela-engine/internal/canonical"
 	"github.com/ridloabelian/shamela-engine/internal/hybrid"
 	"github.com/ridloabelian/shamela-engine/internal/store"
 )
 
 // Options configures the REST HTTP server handler.
 type Options struct {
-	Store    *store.Store
-	Searcher *hybrid.Searcher
-	Version  string
+	Store       *store.Store
+	Searcher    *hybrid.Searcher
+	Version     string
+	CORSOrigin  string
+	MCPHandler  http.Handler
+	MCPEndpoint string
 }
 
 type statusRecorder struct {
@@ -290,7 +294,88 @@ func NewHandler(opts Options) http.Handler {
 		writeJSON(w, http.StatusOK, cit)
 	}))
 
-	return recoverMiddleware(mux)
+	mux.HandleFunc("GET /v1/quran/{surah}/{ayah}", instrument("/v1/quran/{surah}/{ayah}", func(w http.ResponseWriter, r *http.Request) {
+		surah, err1 := strconv.Atoi(r.PathValue("surah"))
+		ayah, err2 := strconv.Atoi(r.PathValue("ayah"))
+		_, maxAyahs, ok := canonical.SurahInfo(surah)
+		if err1 != nil || err2 != nil || !ok || ayah < 1 || ayah > maxAyahs {
+			writeErr(w, http.StatusBadRequest, "invalid surah or ayah")
+			return
+		}
+		ctxWin := queryInt(r.URL.Query().Get("context"), 1)
+		res, err := opts.Store.GetQuranVerse(r.Context(), surah, ayah, ctxWin)
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("GET /v1/quran/{surah}", instrument("/v1/quran/{surah}", func(w http.ResponseWriter, r *http.Request) {
+		surah, err := strconv.Atoi(r.PathValue("surah"))
+		surahName, _, ok := canonical.SurahInfo(surah)
+		if err != nil || !ok {
+			writeErr(w, http.StatusBadRequest, "invalid surah")
+			return
+		}
+		q := r.URL.Query()
+		startAyah := queryInt(q.Get("start"), 1)
+		endAyah := queryInt(q.Get("end"), 0)
+		verses, err := opts.Store.GetQuranRange(r.Context(), surah, startAyah, endAyah)
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if err != nil {
+			if strings.Contains(err.Error(), "exceeds surah") {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"surah":         surah,
+			"surah_name_ar": surahName,
+			"count":         len(verses),
+			"verses":        verses,
+		})
+	}))
+
+	if opts.MCPHandler != nil {
+		mcpEndpoint := strings.TrimSpace(opts.MCPEndpoint)
+		if mcpEndpoint == "" {
+			mcpEndpoint = "/mcp"
+		}
+		mux.Handle(mcpEndpoint, opts.MCPHandler)
+	}
+
+	return recoverMiddleware(corsMiddleware(opts.CORSOrigin, mux))
+}
+
+func corsMiddleware(origin string, next http.Handler) http.Handler {
+	origin = strings.TrimSpace(origin)
+	if origin == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		if origin != "*" {
+			w.Header().Add("Vary", "Origin")
+		}
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id")
+		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func recoverMiddleware(next http.Handler) http.Handler {

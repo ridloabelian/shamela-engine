@@ -37,8 +37,8 @@ func TestCLISubcommands(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &packs); err != nil {
 			t.Fatalf("invalid pack list JSON: %v", err)
 		}
-		if len(packs) != 5 {
-			t.Fatalf("got %d packs, want 5", len(packs))
+		if len(packs) != 6 {
+			t.Fatalf("got %d packs, want 6", len(packs))
 		}
 	})
 
@@ -70,6 +70,36 @@ func TestCLISubcommands(t *testing.T) {
 		outQ, err := runCLI("cite", "--uri", "quran:2:255", "--db", dbPath, "--style", "academic")
 		if err != nil || !strings.Contains(outQ, "quran:2:255") {
 			t.Fatalf("cite quran failed: err=%v out=%q", err, outQ)
+		}
+	})
+
+	t.Run("quran subcommand", func(t *testing.T) {
+		out1, err := runCLI("quran", "2:255", "--db", dbPath, "--json")
+		if err != nil || !strings.Contains(out1, `"canonical_uri": "quran:2:255"`) {
+			t.Fatalf("quran 2:255 failed: err=%v out=%q", err, out1)
+		}
+		out2, err := runCLI("quran", "1", "2", "--context", "1", "--db", dbPath)
+		if err != nil || !strings.Contains(out2, "quran:1:1") || !strings.Contains(out2, "quran:1:3") {
+			t.Fatalf("quran 1 2 failed: err=%v out=%q", err, out2)
+		}
+		out3, err := runCLI("quran", "1:1-4", "--db", dbPath, "--json")
+		if err != nil || !strings.Contains(out3, `"count": 4`) {
+			t.Fatalf("quran 1:1-4 failed: err=%v out=%q", err, out3)
+		}
+	})
+
+	t.Run("books, authors, categories, health", func(t *testing.T) {
+		if out, err := runCLI("books", "--madhhab", "shafii", "--db", dbPath, "--json"); err != nil || !strings.Contains(out, `"book_id": 1446`) {
+			t.Fatalf("books failed: err=%v out=%q", err, out)
+		}
+		if out, err := runCLI("authors", "--death-min", "150", "--death-max", "450", "--db", dbPath, "--json"); err != nil || !strings.Contains(out, `"count":`) {
+			t.Fatalf("authors failed: err=%v out=%q", err, out)
+		}
+		if out, err := runCLI("categories", "--db", dbPath, "--json"); err != nil || !strings.Contains(out, `"categories":`) {
+			t.Fatalf("categories failed: err=%v out=%q", err, out)
+		}
+		if out, err := runCLI("health", "--db", dbPath, "--json"); err != nil || !strings.Contains(out, `"fts5_ready": true`) {
+			t.Fatalf("health failed: err=%v out=%q", err, out)
 		}
 	})
 }

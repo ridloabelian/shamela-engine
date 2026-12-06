@@ -19,7 +19,7 @@ type Dependencies struct {
 	Version  string
 }
 
-// NewServer constructs an MCP Server with all 10 shamela-engine tools registered.
+// NewServer constructs an MCP Server with all 12 shamela-engine tools registered.
 func NewServer(deps Dependencies) *mcp.Server {
 	version := deps.Version
 	if version == "" {

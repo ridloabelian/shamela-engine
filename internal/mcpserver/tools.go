@@ -2,9 +2,12 @@ package mcpserver
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/ridloabelian/shamela-engine/internal/canonical"
 	"github.com/ridloabelian/shamela-engine/internal/hybrid"
 	"github.com/ridloabelian/shamela-engine/internal/store"
 )
@@ -31,6 +34,8 @@ func registerTools(server *mcp.Server, deps Dependencies) {
 	registerBooksByPeriod(server, deps)
 	registerFormatCitation(server, deps)
 	registerEngineHealth(server, deps)
+	registerGetQuranVerse(server, deps)
+	registerGetQuranRange(server, deps)
 }
 
 // --- 1. search_pages ---
@@ -360,5 +365,81 @@ func registerEngineHealth(server *mcp.Server, deps Dependencies) {
 			out.VectorBackend = deps.Searcher.Backend.Name()
 		}
 		return nil, out, nil
+	})
+}
+
+// --- 11. get_quran_verse ---
+
+type getQuranVerseInput struct {
+	URI     string `json:"uri,omitempty" jsonschema:"Canonical Quran URI (quran:<surah>:<ayah>)."`
+	Surah   int    `json:"surah,omitempty" jsonschema:"Surah number (1..114, used when uri is omitted)."`
+	Ayah    int    `json:"ayah,omitempty" jsonschema:"Ayah number within the surah (used when uri is omitted)."`
+	Context *int   `json:"context,omitempty" jsonschema:"Number of preceding and following ayahs to include (default 1, max 10)."`
+}
+
+func registerGetQuranVerse(server *mcp.Server, deps Dependencies) {
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_quran_verse",
+		Description: "Read a Quran verse (with Uthmani and normalized text) along with surrounding context ayahs and canonical_uri.",
+		Annotations: readOnlyAnnotations(),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in getQuranVerseInput) (*mcp.CallToolResult, store.QuranVerseContextResponse, error) {
+		surah, ayah := in.Surah, in.Ayah
+		if strings.TrimSpace(in.URI) != "" {
+			ref, err := canonical.ParseURI(in.URI)
+			if err != nil {
+				return nil, store.QuranVerseContextResponse{}, err
+			}
+			if ref.Kind != canonical.KindQuran {
+				return nil, store.QuranVerseContextResponse{}, fmt.Errorf("expected quran URI, got %q", in.URI)
+			}
+			surah, ayah = ref.Surah, ref.Ayah
+		}
+		ctxWin := 1
+		if in.Context != nil {
+			ctxWin = *in.Context
+		}
+		resp, err := deps.Store.GetQuranVerse(ctx, surah, ayah, ctxWin)
+		if err != nil {
+			return nil, store.QuranVerseContextResponse{}, err
+		}
+		return nil, resp, nil
+	})
+}
+
+// --- 12. get_quran_range ---
+
+type getQuranRangeInput struct {
+	Surah     int `json:"surah" jsonschema:"Surah number (1..114)."`
+	StartAyah int `json:"start_ayah,omitempty" jsonschema:"First ayah number (default 1)."`
+	EndAyah   int `json:"end_ayah,omitempty" jsonschema:"Last ayah number (max 50 verses per call)."`
+}
+
+type quranRangeOutput struct {
+	Surah       int                      `json:"surah"`
+	SurahNameAr string                   `json:"surah_name_ar"`
+	Count       int                      `json:"count"`
+	Verses      []store.QuranVerseRecord `json:"verses"`
+}
+
+func registerGetQuranRange(server *mcp.Server, deps Dependencies) {
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_quran_range",
+		Description: "Read a contiguous range of Quran verses (up to 50 ayahs per call) within a surah, each tagged with canonical_uri.",
+		Annotations: readOnlyAnnotations(),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in getQuranRangeInput) (*mcp.CallToolResult, quranRangeOutput, error) {
+		surahName, _, ok := canonical.SurahInfo(in.Surah)
+		if !ok {
+			return nil, quranRangeOutput{}, fmt.Errorf("invalid surah %d (expected 1..114)", in.Surah)
+		}
+		verses, err := deps.Store.GetQuranRange(ctx, in.Surah, in.StartAyah, in.EndAyah)
+		if err != nil {
+			return nil, quranRangeOutput{}, err
+		}
+		return nil, quranRangeOutput{
+			Surah:       in.Surah,
+			SurahNameAr: surahName,
+			Count:       len(verses),
+			Verses:      verses,
+		}, nil
 	})
 }

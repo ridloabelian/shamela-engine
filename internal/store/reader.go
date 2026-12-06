@@ -81,6 +81,25 @@ type CiteResponse struct {
 	Ayah         int    `json:"ayah,omitempty"`
 }
 
+// QuranVerseRecord represents a single Quran verse with its canonical URI.
+type QuranVerseRecord struct {
+	CanonicalURI string `json:"canonical_uri"`
+	ID           int    `json:"id,omitempty"`
+	Surah        int    `json:"surah"`
+	Ayah         int    `json:"ayah"`
+	SurahNameAr  string `json:"surah_name_ar"`
+	Body         string `json:"body"`
+	Uthmani      string `json:"uthmani,omitempty"`
+}
+
+// QuranVerseContextResponse bundles a target Quran verse with surrounding ayahs.
+type QuranVerseContextResponse struct {
+	CanonicalURI string             `json:"canonical_uri"`
+	Verse        QuranVerseRecord   `json:"verse"`
+	PrevVerses   []QuranVerseRecord `json:"prev_verses"`
+	NextVerses   []QuranVerseRecord `json:"next_verses"`
+}
+
 // HealthReport summarizes database health, active schema mode, and corpus counts.
 type HealthReport struct {
 	Status     string     `json:"status"`
@@ -1024,4 +1043,176 @@ func truncateExcerpt(text string, maxRunes int) string {
 		}
 	}
 	return strings.TrimRight(string(runes[:cut]), " ") + "…"
+}
+
+// GetQuranVerse fetches a target Quran verse (surah:ayah) along with surrounding context verses.
+func (s *Store) GetQuranVerse(ctx context.Context, surah, ayah, contextWindow int) (QuranVerseContextResponse, error) {
+	surahName, maxAyahs, ok := canonical.SurahInfo(surah)
+	if !ok || ayah < 1 || ayah > maxAyahs {
+		return QuranVerseContextResponse{}, fmt.Errorf("invalid quran reference %d:%d", surah, ayah)
+	}
+	if contextWindow < 0 {
+		contextWindow = 0
+	}
+	if contextWindow > 10 {
+		contextWindow = 10
+	}
+	startAyah := max(1, ayah-contextWindow)
+	endAyah := min(maxAyahs, ayah+contextWindow)
+
+	verses, err := s.fetchQuranSlice(ctx, surah, surahName, startAyah, endAyah)
+	if err != nil {
+		return QuranVerseContextResponse{}, err
+	}
+
+	var target QuranVerseRecord
+	foundTarget := false
+	prevVerses := make([]QuranVerseRecord, 0)
+	nextVerses := make([]QuranVerseRecord, 0)
+	for _, v := range verses {
+		switch {
+		case v.Ayah < ayah:
+			prevVerses = append(prevVerses, v)
+		case v.Ayah == ayah:
+			target = v
+			foundTarget = true
+		default:
+			nextVerses = append(nextVerses, v)
+		}
+	}
+	if !foundTarget {
+		return QuranVerseContextResponse{}, fmt.Errorf("quran %d:%d: %w", surah, ayah, ErrNotFound)
+	}
+
+	return QuranVerseContextResponse{
+		CanonicalURI: target.CanonicalURI,
+		Verse:        target,
+		PrevVerses:   prevVerses,
+		NextVerses:   nextVerses,
+	}, nil
+}
+
+// GetQuranRange fetches a contiguous range of Quran verses [startAyah..endAyah] (clamped to 50 verses).
+func (s *Store) GetQuranRange(ctx context.Context, surah, startAyah, endAyah int) ([]QuranVerseRecord, error) {
+	surahName, maxAyahs, ok := canonical.SurahInfo(surah)
+	if !ok {
+		return nil, fmt.Errorf("invalid surah %d", surah)
+	}
+	if startAyah <= 0 {
+		startAyah = 1
+	}
+	if startAyah > maxAyahs {
+		return nil, fmt.Errorf("start_ayah %d exceeds surah %d length (%d)", startAyah, surah, maxAyahs)
+	}
+	if endAyah <= 0 {
+		endAyah = startAyah + 9
+	}
+	if endAyah < startAyah {
+		endAyah = startAyah
+	}
+	if endAyah > startAyah+49 {
+		endAyah = startAyah + 49
+	}
+	if endAyah > maxAyahs {
+		endAyah = maxAyahs
+	}
+
+	verses, err := s.fetchQuranSlice(ctx, surah, surahName, startAyah, endAyah)
+	if err != nil {
+		return nil, err
+	}
+	if len(verses) == 0 {
+		return nil, fmt.Errorf("quran %d:%d-%d: %w", surah, startAyah, endAyah, ErrNotFound)
+	}
+	return verses, nil
+}
+
+func (s *Store) fetchQuranSlice(ctx context.Context, surah int, surahName string, startAyah, endAyah int) ([]QuranVerseRecord, error) {
+	if s.mode == SchemaBM25Chunks {
+		count := endAyah - startAyah + 1
+		placeholders := make([]string, 0, count)
+		args := make([]any, 0, count)
+		for a := startAyah; a <= endAyah; a++ {
+			placeholders = append(placeholders, "?")
+			args = append(args, fmt.Sprintf("%d:%d", surah, a))
+		}
+		querySQL := fmt.Sprintf(
+			`SELECT page, COALESCE(title,''), text_norm FROM chunks
+			 WHERE CAST(book_id AS INTEGER) = 0 AND page IN (%s) ORDER BY rowid ASC`,
+			strings.Join(placeholders, ","),
+		)
+		rows, err := s.db.QueryContext(ctx, querySQL, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+
+		type chunkVerse struct {
+			name   string
+			bodies []string
+		}
+		byRef := make(map[string]*chunkVerse, count)
+		for rows.Next() {
+			var pgRef, title, txt string
+			if err := rows.Scan(&pgRef, &title, &txt); err != nil {
+				return nil, err
+			}
+			cv, ok := byRef[pgRef]
+			if !ok {
+				cv = &chunkVerse{name: title}
+				byRef[pgRef] = cv
+			}
+			cv.bodies = append(cv.bodies, txt)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+
+		out := make([]QuranVerseRecord, 0, len(byRef))
+		for a := startAyah; a <= endAyah; a++ {
+			ref := fmt.Sprintf("%d:%d", surah, a)
+			cv, ok := byRef[ref]
+			if !ok || len(cv.bodies) == 0 {
+				continue
+			}
+			name := cv.name
+			if name == "" {
+				name = surahName
+			}
+			out = append(out, QuranVerseRecord{
+				CanonicalURI: canonical.FormatQuranURI(surah, a),
+				Surah:        surah,
+				Ayah:         a,
+				SurahNameAr:  name,
+				Body:         strings.Join(cv.bodies, " "),
+			})
+		}
+		return out, nil
+	}
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, surah, ayah, surah_name_ar, body, COALESCE(uthmani, '')
+		 FROM quran_verses
+		 WHERE surah = ? AND ayah BETWEEN ? AND ?
+		 ORDER BY ayah ASC`,
+		surah, startAyah, endAyah,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]QuranVerseRecord, 0)
+	for rows.Next() {
+		var r QuranVerseRecord
+		if err := rows.Scan(&r.ID, &r.Surah, &r.Ayah, &r.SurahNameAr, &r.Body, &r.Uthmani); err != nil {
+			return nil, err
+		}
+		if r.SurahNameAr == "" {
+			r.SurahNameAr = surahName
+		}
+		r.CanonicalURI = canonical.FormatQuranURI(r.Surah, r.Ayah)
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }

@@ -1,6 +1,6 @@
 {
-  "version": "0.1.0",
-  "generated_at": "2026-12-03",
+  "version": "0.2.0",
+  "generated_at": "2026-12-06",
   "datasets": {
     "shamela4": {
       "repo": "AuthenticIlm/Shamela4_Full_DB",
@@ -498,6 +498,123 @@
           "pages": 734,
           "bytes": 1606834,
           "hf_path": "17__الفقه-الحنبلي/1456__الروض-المربع-شرح-زاد-المستقنع-ط-المؤيد-والرسالة"
+        }
+      ]
+    },
+    {
+      "name": "aqeedah-usul",
+      "title": "Core Aqeedah & Usul al-Fiqh Pack (8 Foundational Works)",
+      "description": "Eight foundational classical texts in Sunni creed (al-Tahawiyyah commentary, al-Wasitiyyah, al-Ibanah, Lum'at al-I'tiqad) and legal theory (al-Risalah, al-Waraqat, al-Mustasfa, al-Muwafaqat).",
+      "source_type": "hf_shamela4_jsonl",
+      "source_repo": "AuthenticIlm/Shamela4_Full_DB",
+      "license": "MIT",
+      "book_count": 8,
+      "total_pages": 5416,
+      "download_bytes": 17979789,
+      "books": [
+        {
+          "book_id": 2970,
+          "shamela_id": 8352,
+          "title_ar": "شرح العقيدة الطحاوية - ط الرسالة",
+          "author_ar": "ابن أبي العز",
+          "death_hijri": 792,
+          "category_id": 1,
+          "category_ar": "العقيدة",
+          "madhhab": "aqeedah",
+          "pages": 797,
+          "bytes": 2285354,
+          "hf_path": "01__العقيدة/2970__شرح-العقيدة-الطحاوية-ط-الرسالة"
+        },
+        {
+          "book_id": 5479,
+          "shamela_id": 18098,
+          "title_ar": "العقيدة الواسطية - ت ابن مانع",
+          "author_ar": "ابن تيمية",
+          "death_hijri": 728,
+          "category_id": 1,
+          "category_ar": "العقيدة",
+          "madhhab": "aqeedah",
+          "pages": 32,
+          "bytes": 90657,
+          "hf_path": "01__العقيدة/5479__العقيدة-الواسطية-ت-ابن-مانع"
+        },
+        {
+          "book_id": 2871,
+          "shamela_id": 8178,
+          "title_ar": "الإبانة عن أصول الديانة - ت فوقية",
+          "author_ar": "أبو الحسن الأشعري",
+          "death_hijri": 324,
+          "category_id": 1,
+          "category_ar": "العقيدة",
+          "madhhab": "aqeedah",
+          "pages": 246,
+          "bytes": 289323,
+          "hf_path": "01__العقيدة/2871__الإبانة-عن-أصول-الديانة-ت-فوقية"
+        },
+        {
+          "book_id": 7003,
+          "shamela_id": 30855,
+          "title_ar": "لمعة الاعتقاد",
+          "author_ar": "ابن قدامة",
+          "death_hijri": 620,
+          "category_id": 1,
+          "category_ar": "العقيدة",
+          "madhhab": "aqeedah",
+          "pages": 39,
+          "bytes": 62208,
+          "hf_path": "01__العقيدة/7003__لمعة-الاعتقاد"
+        },
+        {
+          "book_id": 2872,
+          "shamela_id": 8180,
+          "title_ar": "الرسالة للشافعي",
+          "author_ar": "الشافعي",
+          "death_hijri": 204,
+          "category_id": 11,
+          "category_ar": "أصول الفقه",
+          "madhhab": "usul",
+          "pages": 685,
+          "bytes": 1824796,
+          "hf_path": "11__أصول-الفقه/2872__الرسالة-للشافعي"
+        },
+        {
+          "book_id": 2176,
+          "shamela_id": 6297,
+          "title_ar": "الورقات",
+          "author_ar": "الجويني، أبو المعالي",
+          "death_hijri": 478,
+          "category_id": 11,
+          "category_ar": "أصول الفقه",
+          "madhhab": "usul",
+          "pages": 25,
+          "bytes": 30261,
+          "hf_path": "11__أصول-الفقه/2176__الورقات"
+        },
+        {
+          "book_id": 1866,
+          "shamela_id": 5459,
+          "title_ar": "المستصفى",
+          "author_ar": "أبو حامد الغزالي",
+          "death_hijri": 505,
+          "category_id": 11,
+          "category_ar": "أصول الفقه",
+          "madhhab": "usul",
+          "pages": 381,
+          "bytes": 3149580,
+          "hf_path": "11__أصول-الفقه/1866__المستصفى"
+        },
+        {
+          "book_id": 4281,
+          "shamela_id": 11435,
+          "title_ar": "الموافقات",
+          "author_ar": "الشاطبي الأصولي النحوي",
+          "death_hijri": 790,
+          "category_id": 11,
+          "category_ar": "أصول الفقه",
+          "madhhab": "usul",
+          "pages": 3211,
+          "bytes": 10247610,
+          "hf_path": "11__أصول-الفقه/4281__الموافقات"
         }
       ]
     },

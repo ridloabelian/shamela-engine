@@ -144,6 +144,36 @@ func buildOpenAPISpec(version string) []byte {
 					"responses": map[string]any{"200": map[string]any{"description": "Formatted citation"}},
 				},
 			},
+			"/v1/quran/{surah}/{ayah}": map[string]any{
+				"get": map[string]any{
+					"summary": "Read a Quran verse with surrounding context verses",
+					"parameters": []map[string]any{
+						{"name": "surah", "in": "path", "required": true, "schema": map[string]any{"type": "integer", "minimum": 1, "maximum": 114}},
+						{"name": "ayah", "in": "path", "required": true, "schema": map[string]any{"type": "integer", "minimum": 1}},
+						{"name": "context", "in": "query", "schema": map[string]any{"type": "integer", "default": 1}},
+					},
+					"responses": map[string]any{
+						"200": map[string]any{"description": "Verse and context"},
+						"400": map[string]any{"description": "Invalid surah or ayah"},
+						"404": map[string]any{"description": "Verse not found"},
+					},
+				},
+			},
+			"/v1/quran/{surah}": map[string]any{
+				"get": map[string]any{
+					"summary": "Read a contiguous range of Quran verses [start..end] within a surah",
+					"parameters": []map[string]any{
+						{"name": "surah", "in": "path", "required": true, "schema": map[string]any{"type": "integer", "minimum": 1, "maximum": 114}},
+						{"name": "start", "in": "query", "schema": map[string]any{"type": "integer", "default": 1}},
+						{"name": "end", "in": "query", "schema": map[string]any{"type": "integer"}},
+					},
+					"responses": map[string]any{
+						"200": map[string]any{"description": "Quran verse range"},
+						"400": map[string]any{"description": "Invalid surah or ayah range"},
+						"404": map[string]any{"description": "Verses not found"},
+					},
+				},
+			},
 		},
 	}
 	b, _ := json.MarshalIndent(spec, "", "  ")

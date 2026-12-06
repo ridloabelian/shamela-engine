@@ -197,3 +197,60 @@ func TestHTTPAPIErrorStatusMapping(t *testing.T) {
 		}
 	})
 }
+
+func TestHTTPAPIQuranCORSAndMountedMCP(t *testing.T) {
+	st := testutil.NewNativeTestStore(t)
+	mcpMarker := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"mcp":"ok"}`))
+	})
+	h := httpapi.NewHandler(httpapi.Options{
+		Store:       st,
+		Version:     "v0.2.0-test",
+		CORSOrigin:  "*",
+		MCPHandler:  mcpMarker,
+		MCPEndpoint: "/mcp",
+	})
+
+	doReq := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// Quran verse + context
+	rrVerse := doReq(http.MethodGet, "/v1/quran/1/2?context=1")
+	if rrVerse.Code != http.StatusOK || !strings.Contains(rrVerse.Body.String(), `"canonical_uri":"quran:1:2"`) {
+		t.Fatalf("GET /v1/quran/1/2 = %d: %s", rrVerse.Code, rrVerse.Body.String())
+	}
+
+	// Quran range
+	rrRange := doReq(http.MethodGet, "/v1/quran/1?start=2&end=4")
+	if rrRange.Code != http.StatusOK || !strings.Contains(rrRange.Body.String(), `"count":3`) {
+		t.Fatalf("GET /v1/quran/1?start=2&end=4 = %d: %s", rrRange.Code, rrRange.Body.String())
+	}
+
+	// Invalid surah -> 400; missing verse -> 404
+	if rr := doReq(http.MethodGet, "/v1/quran/115/1"); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid surah, got %d", rr.Code)
+	}
+	if rr := doReq(http.MethodGet, "/v1/quran/2/100"); rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing verse, got %d", rr.Code)
+	}
+
+	// CORS headers + OPTIONS preflight
+	if got := rrVerse.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("CORS Allow-Origin = %q, want *", got)
+	}
+	rrOpt := doReq(http.MethodOptions, "/v1/search")
+	if rrOpt.Code != http.StatusNoContent || rrOpt.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("OPTIONS preflight = %d headers=%v", rrOpt.Code, rrOpt.Header())
+	}
+
+	// Mounted MCP endpoint
+	rrMCP := doReq(http.MethodPost, "/mcp")
+	if rrMCP.Code != http.StatusOK || !strings.Contains(rrMCP.Body.String(), `"mcp":"ok"`) {
+		t.Fatalf("POST /mcp = %d: %s", rrMCP.Code, rrMCP.Body.String())
+	}
+}

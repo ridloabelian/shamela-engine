@@ -105,3 +105,22 @@ func (m *Manifest) Names() []string {
 	}
 	return out
 }
+
+// FindBookByID searches all curated JSONL packs in the manifest for a matching
+// book_id or shamela_id.
+func (m *Manifest) FindBookByID(id int) (BookSpec, bool) {
+	if id <= 0 {
+		return BookSpec{}, false
+	}
+	for _, p := range m.Packs {
+		if p.SourceType != SourceHFShamela4JSONL {
+			continue
+		}
+		for _, b := range p.Books {
+			if b.BookID == id || (b.ShamelaID > 0 && b.ShamelaID == id) {
+				return b, true
+			}
+		}
+	}
+	return BookSpec{}, false
+}

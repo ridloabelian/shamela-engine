@@ -457,6 +457,60 @@ func TestStemmedOnlySnippetFallbackAndHydration(t *testing.T) {
 	}
 }
 
+func TestQuranReaderNativeAndChunks(t *testing.T) {
+	ctx := context.Background()
+
+	runSuite := func(t *testing.T, st *store.Store) {
+		t.Helper()
+		res, err := st.GetQuranVerse(ctx, 1, 2, 1)
+		if err != nil {
+			t.Fatalf("GetQuranVerse(1:2): %v", err)
+		}
+		if res.CanonicalURI != "quran:1:2" || res.Verse.Ayah != 2 {
+			t.Fatalf("unexpected verse: %+v", res)
+		}
+		if len(res.PrevVerses) != 1 || res.PrevVerses[0].CanonicalURI != "quran:1:1" {
+			t.Fatalf("unexpected prev verses: %+v", res.PrevVerses)
+		}
+		if len(res.NextVerses) != 1 || res.NextVerses[0].CanonicalURI != "quran:1:3" {
+			t.Fatalf("unexpected next verses: %+v", res.NextVerses)
+		}
+
+		kursi, err := st.GetQuranVerse(ctx, 2, 255, 0)
+		if err != nil {
+			t.Fatalf("GetQuranVerse(2:255): %v", err)
+		}
+		if kursi.CanonicalURI != "quran:2:255" || !strings.Contains(kursi.Verse.Body, "القيوم") && !strings.Contains(kursi.Verse.Body, "الْقَيُّومُ") {
+			t.Fatalf("unexpected kursi verse: %+v", kursi.Verse)
+		}
+
+		rng, err := st.GetQuranRange(ctx, 1, 2, 5)
+		if err != nil {
+			t.Fatalf("GetQuranRange(1:2-5): %v", err)
+		}
+		if len(rng) != 4 || rng[0].Ayah != 2 || rng[3].Ayah != 5 {
+			t.Fatalf("unexpected range: %+v", rng)
+		}
+
+		if _, err := st.GetQuranVerse(ctx, 2, 100, 1); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound for missing verse 2:100, got %v", err)
+		}
+		if _, err := st.GetQuranVerse(ctx, 115, 1, 0); err == nil {
+			t.Fatal("expected error for invalid surah 115")
+		}
+		if _, err := st.GetQuranVerse(ctx, 1, 8, 0); err == nil {
+			t.Fatal("expected error for ayah 8 in surah 1")
+		}
+	}
+
+	t.Run("native", func(t *testing.T) {
+		runSuite(t, testutil.NewNativeTestStore(t))
+	})
+	t.Run("bm25_chunks", func(t *testing.T) {
+		runSuite(t, testutil.NewBM25ChunksTestStore(t))
+	})
+}
+
 func BenchmarkSearchBM25(b *testing.B) {
 	st := testutil.NewNativeTestStore(b)
 	ctx := context.Background()
